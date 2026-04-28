@@ -1,23 +1,27 @@
 package com.researchos.service;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.researchos.config.ResearchOsProperties;
 import com.researchos.dto.ApiDtos.*;
+import com.researchos.entity.OauthAccountEntity;
+import com.researchos.entity.UserEntity;
+import com.researchos.entity.UserProfileEntity;
+import com.researchos.mapper.OauthAccountMapper;
+import com.researchos.mapper.UserMapper;
+import com.researchos.mapper.UserProfileMapper;
 import com.researchos.security.JwtService;
 import com.researchos.support.ApiException;
-import com.researchos.support.Db;
 import com.researchos.support.DtoMapper;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.sql.PreparedStatement;
-import java.sql.Statement;
 import java.util.List;
-import java.util.Map;
+import org.springframework.core.io.FileSystemResource;
+import org.springframework.core.io.Resource;
 import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.support.GeneratedKeyHolder;
-import org.springframework.jdbc.support.KeyHolder;
+import org.springframework.http.MediaType;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -25,13 +29,25 @@ import org.springframework.web.multipart.MultipartFile;
 
 @Service
 public class AuthService {
-  private final JdbcTemplate jdbc;
+  private static final List<String> ALLOWED_AVATAR_TYPES = List.of("image/jpeg", "image/png", "image/webp", "image/gif");
+
+  private final UserMapper userMapper;
+  private final UserProfileMapper userProfileMapper;
+  private final OauthAccountMapper oauthAccountMapper;
   private final PasswordEncoder passwordEncoder;
   private final JwtService jwtService;
   private final ResearchOsProperties properties;
 
-  public AuthService(JdbcTemplate jdbc, PasswordEncoder passwordEncoder, JwtService jwtService, ResearchOsProperties properties) {
-    this.jdbc = jdbc;
+  public AuthService(
+      UserMapper userMapper,
+      UserProfileMapper userProfileMapper,
+      OauthAccountMapper oauthAccountMapper,
+      PasswordEncoder passwordEncoder,
+      JwtService jwtService,
+      ResearchOsProperties properties) {
+    this.userMapper = userMapper;
+    this.userProfileMapper = userProfileMapper;
+    this.oauthAccountMapper = oauthAccountMapper;
     this.passwordEncoder = passwordEncoder;
     this.jwtService = jwtService;
     this.properties = properties;
@@ -40,107 +56,172 @@ public class AuthService {
   @Transactional
   public LoginResponse login(UserDTO request) {
     bootstrapAdmin();
-    Map<String, Object> user = findUser(request.username());
-    if (user == null || !passwordEncoder.matches(request.password(), String.valueOf(user.get("passwordHash")))) {
-      throw new ApiException(HttpStatus.UNAUTHORIZED, "账号或密码错误");
+    UserEntity user = userMapper.selectOne(new LambdaQueryWrapper<UserEntity>()
+        .eq(UserEntity::getUsername, request.username())
+        .last("LIMIT 1"));
+    if (user == null || !passwordEncoder.matches(request.password(), user.getPasswordHash())) {
+      throw new ApiException(HttpStatus.UNAUTHORIZED, "Invalid username or password");
     }
-    Long userId = ((Number) user.get("id")).longValue();
-    ensureProfile(userId);
-    return new LoginResponse(jwtService.issue(userId), me(userId));
+    ensureProfile(user.getId());
+    return new LoginResponse(jwtService.issue(user.getId()), me(user.getId()));
   }
 
   public MeResponse me(Long userId) {
-    Map<String, Object> user = jdbc.queryForObject("""
-        SELECT u.id, u.username, u.display_name, u.email, u.role, u.status,
-               p.avatar_url, p.bio, p.research_direction
-        FROM users u LEFT JOIN user_profiles p ON p.user_id = u.id
-        WHERE u.id = ?
-        """, (rs, rowNum) -> Db.row(rs), userId);
-    List<OAuthAccountDTO> accounts = jdbc.query("SELECT provider, external_user_id, display_name, linked_at FROM oauth_accounts WHERE user_id = ?",
-        (rs, rowNum) -> DtoMapper.oauth(Db.row(rs)), userId);
-    return new MeResponse(DtoMapper.userProfile(user), accounts);
+    UserEntity user = userMapper.selectById(userId);
+    if (user == null) throw new ApiException(HttpStatus.NOT_FOUND, "User not found");
+    UserProfileEntity profile = userProfileMapper.selectById(userId);
+    List<OAuthAccountDTO> accounts = oauthAccountMapper.selectList(new LambdaQueryWrapper<OauthAccountEntity>()
+            .eq(OauthAccountEntity::getUserId, userId)
+            .orderByDesc(OauthAccountEntity::getLinkedAt))
+        .stream()
+        .map(DtoMapper::oauth)
+        .toList();
+    return new MeResponse(DtoMapper.userProfile(user, profile), accounts);
   }
 
   @Transactional
   public MeResponse updateProfile(Long userId, ProfileUpdateRequest request) {
-    jdbc.update("UPDATE users SET display_name = ? WHERE id = ?", request.displayName(), userId);
+    String avatarUrl = blankToNull(request.avatarUrl());
+    userMapper.update(
+        null,
+        new LambdaUpdateWrapper<UserEntity>()
+            .set(UserEntity::getDisplayName, request.displayName())
+            .eq(UserEntity::getId, userId));
     ensureProfile(userId);
-    jdbc.update("UPDATE user_profiles SET bio = ?, research_direction = ?, avatar_url = COALESCE(?, avatar_url) WHERE user_id = ?",
-        nullToEmpty(request.bio()), nullToEmpty(request.bio()), blankToNull(request.avatarUrl()), userId);
+    userProfileMapper.update(
+        null,
+        new LambdaUpdateWrapper<UserProfileEntity>()
+            .set(UserProfileEntity::getBio, nullToEmpty(request.bio()))
+            .set(UserProfileEntity::getResearchDirection, nullToEmpty(request.bio()))
+            .set(avatarUrl != null, UserProfileEntity::getAvatarUrl, avatarUrl)
+            .eq(UserProfileEntity::getUserId, userId));
     return me(userId);
   }
 
   @Transactional
   public AvatarResponse saveAvatar(Long userId, MultipartFile file) {
     if (file == null || file.isEmpty()) {
-      throw new ApiException(HttpStatus.BAD_REQUEST, "头像文件不能为空");
+      throw new ApiException(HttpStatus.BAD_REQUEST, "Avatar file is required");
     }
+    if (file.getSize() > properties.maxAvatarBytes()) {
+      throw new ApiException(HttpStatus.PAYLOAD_TOO_LARGE, "Avatar must be <= 1MB");
+    }
+    String contentType = file.getContentType() == null ? "" : file.getContentType().toLowerCase();
+    if (!ALLOWED_AVATAR_TYPES.contains(contentType)) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "Avatar type must be JPG/PNG/WEBP/GIF");
+    }
+
     try {
       Path dir = Paths.get(properties.uploadDir(), "avatars").toAbsolutePath().normalize();
       Files.createDirectories(dir);
-      String original = file.getOriginalFilename() == null ? "avatar" : file.getOriginalFilename().replaceAll("[^a-zA-Z0-9._-]", "_");
-      String filename = userId + "-" + System.currentTimeMillis() + "-" + original;
+      String filename = userId + "-" + System.currentTimeMillis() + extensionFor(contentType);
       Path target = dir.resolve(filename).normalize();
       if (!target.startsWith(dir)) {
-        throw new ApiException(HttpStatus.BAD_REQUEST, "非法文件名");
+        throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid avatar filename");
       }
       file.transferTo(target);
-      String url = "/" + properties.uploadDir().replace("\\", "/") + "/avatars/" + filename;
+      String url = "/api/v1/public/users/" + userId + "/avatar?v=" + System.currentTimeMillis();
       ensureProfile(userId);
-      jdbc.update("UPDATE user_profiles SET avatar_url = ? WHERE user_id = ?", url, userId);
-      return new AvatarResponse(url);
+      userProfileMapper.update(
+          null,
+          new LambdaUpdateWrapper<UserProfileEntity>()
+              .set(UserProfileEntity::getAvatarUrl, url)
+              .set(UserProfileEntity::getAvatarPath, target.toString())
+              .eq(UserProfileEntity::getUserId, userId));
+      return new AvatarResponse(url, properties.maxAvatarBytes());
     } catch (IOException ex) {
-      throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "头像保存失败");
+      throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "Avatar save failed");
+    }
+  }
+
+  public AvatarFile loadAvatar(Long targetUserId) {
+    UserProfileEntity profile = userProfileMapper.selectById(targetUserId);
+    if (profile == null || profile.getAvatarPath() == null || profile.getAvatarPath().isBlank()) {
+      throw new ApiException(HttpStatus.NOT_FOUND, "Avatar not found");
+    }
+    Path path = Paths.get(profile.getAvatarPath()).toAbsolutePath().normalize();
+    Path avatarRoot = Paths.get(properties.uploadDir(), "avatars").toAbsolutePath().normalize();
+    if (!path.startsWith(avatarRoot) || !Files.exists(path) || !Files.isRegularFile(path)) {
+      throw new ApiException(HttpStatus.NOT_FOUND, "Avatar file not found");
+    }
+    try {
+      String contentType = Files.probeContentType(path);
+      MediaType mediaType = contentType == null ? MediaType.APPLICATION_OCTET_STREAM : MediaType.parseMediaType(contentType);
+      return new AvatarFile(new FileSystemResource(path), mediaType, Files.size(path));
+    } catch (IOException ex) {
+      throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "Avatar read failed");
     }
   }
 
   @Transactional
   public OAuthAccountDTO linkOauth(Long userId, String provider, OAuthLinkRequest request) {
-    String normalized = provider.toLowerCase();
+    String normalized = provider == null ? "" : provider.toLowerCase();
     if (!List.of("wechat", "feishu").contains(normalized)) {
-      throw new ApiException(HttpStatus.BAD_REQUEST, "仅支持 wechat 或 feishu");
+      throw new ApiException(HttpStatus.BAD_REQUEST, "Provider must be wechat or feishu");
     }
-    String externalUserId = blankToNull(request.externalUserId()) == null ? normalized + "-" + userId : request.externalUserId();
-    String displayName = blankToNull(request.displayName()) == null ? normalized : request.displayName();
-    jdbc.update("""
-        INSERT INTO oauth_accounts (user_id, provider, external_user_id, display_name)
-        VALUES (?, ?, ?, ?)
-        ON DUPLICATE KEY UPDATE external_user_id = VALUES(external_user_id), display_name = VALUES(display_name), linked_at = CURRENT_TIMESTAMP
-        """, userId, normalized, externalUserId, displayName);
-    return jdbc.queryForObject("SELECT provider, external_user_id, display_name, linked_at FROM oauth_accounts WHERE user_id = ? AND provider = ?",
-        (rs, rowNum) -> DtoMapper.oauth(Db.row(rs)), userId, normalized);
+    OauthAccountEntity existing = oauthAccountMapper.selectOne(new LambdaQueryWrapper<OauthAccountEntity>()
+        .eq(OauthAccountEntity::getUserId, userId)
+        .eq(OauthAccountEntity::getProvider, normalized)
+        .last("LIMIT 1"));
+
+    String externalUserId = blankToNull(request.externalUserId()) == null ? normalized + "-" + userId : request.externalUserId().trim();
+    String displayName = blankToNull(request.displayName()) == null ? normalized : request.displayName().trim();
+
+    if (existing == null) {
+      OauthAccountEntity entity = new OauthAccountEntity();
+      entity.setUserId(userId);
+      entity.setProvider(normalized);
+      entity.setExternalUserId(externalUserId);
+      entity.setDisplayName(displayName);
+      oauthAccountMapper.insert(entity);
+      return DtoMapper.oauth(entity);
+    }
+
+    oauthAccountMapper.update(
+        null,
+        new LambdaUpdateWrapper<OauthAccountEntity>()
+            .set(OauthAccountEntity::getExternalUserId, externalUserId)
+            .set(OauthAccountEntity::getDisplayName, displayName)
+            .setSql("linked_at = CURRENT_TIMESTAMP")
+            .eq(OauthAccountEntity::getId, existing.getId()));
+    existing.setExternalUserId(externalUserId);
+    existing.setDisplayName(displayName);
+    return DtoMapper.oauth(existing);
   }
 
   private void bootstrapAdmin() {
-    Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM users", Integer.class);
-    if (count != null && count > 0) return;
-    KeyHolder keyHolder = new GeneratedKeyHolder();
-    jdbc.update(connection -> {
-      PreparedStatement ps = connection.prepareStatement(
-          "INSERT INTO users (username, password_hash, display_name, role) VALUES (?, ?, ?, ?)",
-          Statement.RETURN_GENERATED_KEYS);
-      ps.setString(1, "admin");
-      ps.setString(2, passwordEncoder.encode("admin123"));
-      ps.setString(3, "Research Admin");
-      ps.setString(4, "ADMIN");
-      return ps;
-    }, keyHolder);
-    long userId = keyHolder.getKey().longValue();
-    jdbc.update("INSERT INTO user_profiles (user_id, bio, research_direction) VALUES (?, ?, ?)",
-        userId, "肿瘤免疫、单细胞分析、知识库驱动研究流程。", "肿瘤免疫、单细胞分析、知识库驱动研究流程。");
+    long count = userMapper.selectCount(new LambdaQueryWrapper<>());
+    if (count > 0) return;
+    UserEntity user = new UserEntity();
+    user.setUsername("admin");
+    user.setPasswordHash(passwordEncoder.encode("admin123"));
+    user.setDisplayName("Research Admin");
+    user.setRole("ADMIN");
+    user.setStatus("ACTIVE");
+    userMapper.insert(user);
+
+    UserProfileEntity profile = new UserProfileEntity();
+    profile.setUserId(user.getId());
+    profile.setBio("Tumor immunology, single-cell analysis, knowledge-base-driven workflows.");
+    profile.setResearchDirection("Tumor immunology, single-cell analysis, knowledge-base-driven workflows.");
+    userProfileMapper.insert(profile);
   }
 
   private void ensureProfile(Long userId) {
-    Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM user_profiles WHERE user_id = ?", Integer.class, userId);
-    if (count == null || count == 0) {
-      jdbc.update("INSERT INTO user_profiles (user_id) VALUES (?)", userId);
+    if (userProfileMapper.selectById(userId) == null) {
+      UserProfileEntity profile = new UserProfileEntity();
+      profile.setUserId(userId);
+      userProfileMapper.insert(profile);
     }
   }
 
-  private Map<String, Object> findUser(String username) {
-    List<Map<String, Object>> rows = jdbc.query("SELECT id, username, password_hash, display_name, email, role, status FROM users WHERE username = ?",
-        (rs, rowNum) -> Db.row(rs), username);
-    return rows.isEmpty() ? null : rows.get(0);
+  private String extensionFor(String contentType) {
+    return switch (contentType) {
+      case "image/png" -> ".png";
+      case "image/webp" -> ".webp";
+      case "image/gif" -> ".gif";
+      default -> ".jpg";
+    };
   }
 
   private String nullToEmpty(String value) {
@@ -148,6 +229,8 @@ public class AuthService {
   }
 
   private String blankToNull(String value) {
-    return value == null || value.isBlank() ? null : value.trim();
+    return value == null || value.isBlank() ? null : value;
   }
+
+  public record AvatarFile(Resource resource, MediaType mediaType, long contentLength) {}
 }

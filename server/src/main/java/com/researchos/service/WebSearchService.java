@@ -1,27 +1,29 @@
 package com.researchos.service;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.researchos.config.ResearchOsProperties;
 import com.researchos.dto.ApiDtos.*;
+import com.researchos.entity.WebSearchEntity;
+import com.researchos.mapper.WebSearchMapper;
 import com.researchos.support.ApiException;
-import com.researchos.support.Db;
 import com.researchos.support.DtoMapper;
 import java.util.List;
 import java.util.Map;
 import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.client.RestTemplate;
 
 @Service
 public class WebSearchService {
-  private final JdbcTemplate jdbc;
+  private final WebSearchMapper webSearchMapper;
   private final ResearchOsProperties properties;
   private final AiGateway aiGateway;
   private final RestTemplate restTemplate = new RestTemplate();
 
-  public WebSearchService(JdbcTemplate jdbc, ResearchOsProperties properties, AiGateway aiGateway) {
-    this.jdbc = jdbc;
+  public WebSearchService(WebSearchMapper webSearchMapper, ResearchOsProperties properties, AiGateway aiGateway) {
+    this.webSearchMapper = webSearchMapper;
     this.properties = properties;
     this.aiGateway = aiGateway;
   }
@@ -31,25 +33,46 @@ public class WebSearchService {
   public WebSearchResponse search(Long userId, WebSearchRequest request) {
     String result;
     if (properties.search().webProviderUrl() != null && !properties.search().webProviderUrl().isBlank()) {
-      Map<String, Object> provider = restTemplate.postForObject(properties.search().webProviderUrl(), Map.of("query", request.queryText(), "source", request.source()), Map.class);
+      Map<String, Object> provider = restTemplate.postForObject(
+          properties.search().webProviderUrl(),
+          Map.of("query", request.queryText(), "source", request.source()),
+          Map.class);
       result = provider == null ? "" : String.valueOf(provider.getOrDefault("resultMd", ""));
     } else {
-      result = aiGateway.complete("你是多源网页搜索整理助手。根据用户主题输出 Markdown，包含摘要、关键观点、可验证来源建议、下一步研究动作。不要编造具体 URL。",
-          "来源类型：" + request.source() + "\n搜索主题：" + request.queryText());
+      result = aiGateway.complete(
+          "You are a web research assistant. Return Markdown summary and next steps. Never fabricate URLs.",
+          "Source: " + request.source() + "\nTopic: " + request.queryText());
     }
-    jdbc.update("INSERT INTO web_searches (user_id, source, query_text, result_md) VALUES (?, ?, ?, ?)", userId, request.source(), request.queryText(), result);
-    Long id = jdbc.queryForObject("SELECT LAST_INSERT_ID()", Long.class);
-    return new WebSearchResponse(id, request.source(), request.queryText(), result);
+
+    WebSearchEntity entity = new WebSearchEntity();
+    entity.setUserId(userId);
+    entity.setSource(request.source());
+    entity.setQueryText(request.queryText());
+    entity.setResultMd(result);
+    entity.setSaved(0);
+    webSearchMapper.insert(entity);
+    return new WebSearchResponse(entity.getId(), request.source(), request.queryText(), result);
   }
 
   public List<WebSearchHistoryDTO> history(Long userId) {
-    return jdbc.query("SELECT * FROM web_searches WHERE user_id = ? ORDER BY created_at DESC LIMIT 30", (rs, rowNum) -> DtoMapper.webSearch(Db.row(rs)), userId);
+    return webSearchMapper.selectList(new LambdaQueryWrapper<WebSearchEntity>()
+            .eq(WebSearchEntity::getUserId, userId)
+            .orderByDesc(WebSearchEntity::getCreatedAt)
+            .last("LIMIT 30"))
+        .stream()
+        .map(DtoMapper::webSearch)
+        .toList();
   }
 
   @Transactional
   public SaveMarkdownResponse save(Long userId, Long searchId) {
-    int updated = jdbc.update("UPDATE web_searches SET saved = 1 WHERE id = ? AND user_id = ?", searchId, userId);
-    if (updated == 0) throw new ApiException(HttpStatus.NOT_FOUND, "搜索记录不存在");
+    int updated = webSearchMapper.update(
+        null,
+        new LambdaUpdateWrapper<WebSearchEntity>()
+            .set(WebSearchEntity::getSaved, 1)
+            .eq(WebSearchEntity::getId, searchId)
+            .eq(WebSearchEntity::getUserId, userId));
+    if (updated == 0) throw new ApiException(HttpStatus.NOT_FOUND, "Search history not found");
     return new SaveMarkdownResponse(true);
   }
 }

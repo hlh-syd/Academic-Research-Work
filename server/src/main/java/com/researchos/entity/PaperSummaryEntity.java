@@ -1,0 +1,77 @@
+package com.researchos.entity;
+
+import com.baomidou.mybatisplus.annotation.IdType;
+import com.baomidou.mybatisplus.annotation.TableField;
+import com.baomidou.mybatisplus.annotation.TableId;
+import com.baomidou.mybatisplus.annotation.TableName;
+import java.time.LocalDateTime;
+
+@TableName("paper_summaries")
+public class PaperSummaryEntity {
+  @TableId(value = "id", type = IdType.AUTO)
+  private Long id;
+
+  @TableField("paper_id")
+  private Long paperId;
+
+  @TableField("user_id")
+  private Long userId;
+
+  @TableField("summary_md")
+  private String summaryMd;
+
+  @TableField("model_name")
+  private String modelName;
+
+  @TableField("created_at")
+  private LocalDateTime createdAt;
+
+  public Long getId() {
+    return id;
+  }
+
+  public void setId(Long id) {
+    this.id = id;
+  }
+
+  public Long getPaperId() {
+    return paperId;
+  }
+
+  public void setPaperId(Long paperId) {
+    this.paperId = paperId;
+  }
+
+  public Long getUserId() {
+    return userId;
+  }
+
+  public void setUserId(Long userId) {
+    this.userId = userId;
+  }
+
+  public String getSummaryMd() {
+    return summaryMd;
+  }
+
+  public void setSummaryMd(String summaryMd) {
+    this.summaryMd = summaryMd;
+  }
+
+  public String getModelName() {
+    return modelName;
+  }
+
+  public void setModelName(String modelName) {
+    this.modelName = modelName;
+  }
+
+  public LocalDateTime getCreatedAt() {
+    return createdAt;
+  }
+
+  public void setCreatedAt(LocalDateTime createdAt) {
+    this.createdAt = createdAt;
+  }
+
+}

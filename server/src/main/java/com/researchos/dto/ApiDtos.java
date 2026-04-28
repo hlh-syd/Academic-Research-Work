@@ -52,7 +52,7 @@ public final class ApiDtos {
       @Size(max = 128) String displayName
   ) {}
 
-  public record AvatarResponse(String avatarUrl) {}
+  public record AvatarResponse(String avatarUrl, Long maxBytes) {}
 
   public record HealthResponse(String status) {}
 
@@ -169,3 +169,5 @@ public final class ApiDtos {
 
   public record RelaxResponse(String result) {}
 }
+
+

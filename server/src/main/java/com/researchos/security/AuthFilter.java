@@ -26,7 +26,13 @@ public class AuthFilter extends OncePerRequestFilter {
   protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
       throws ServletException, IOException {
     String path = request.getRequestURI();
-    if ("OPTIONS".equalsIgnoreCase(request.getMethod()) || path.equals("/api/v1/auth/login") || path.equals("/api/v1/health")) {
+    if ("OPTIONS".equalsIgnoreCase(request.getMethod())
+        || path.equals("/api/v1/auth/login")
+        || path.equals("/api/v1/health")
+        || path.startsWith("/api/v1/public/")
+        || path.startsWith("/swagger-ui")
+        || path.startsWith("/api-docs")
+        || path.startsWith("/v3/api-docs")) {
       chain.doFilter(request, response);
       return;
     }
@@ -49,3 +55,4 @@ public class AuthFilter extends OncePerRequestFilter {
     }
   }
 }
+

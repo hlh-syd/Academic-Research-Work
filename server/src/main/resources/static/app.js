@@ -4,6 +4,14 @@ const confirmDialog = document.getElementById("confirm-dialog");
 const confirmTitle = document.getElementById("confirm-title");
 const confirmMessage = document.getElementById("confirm-message");
 
+window.addEventListener("error", (event) => {
+  console.error("Global error:", event.error || event.message);
+});
+
+window.addEventListener("unhandledrejection", (event) => {
+  console.error("Unhandled promise rejection:", event.reason);
+});
+
 const state = {
   isLoggedIn: false,
   route: "login",
@@ -46,7 +54,26 @@ const state = {
   }
 };
 
-const API_BASE = localStorage.getItem("researchOsApiBase") || "http://localhost:8092/api/v1";
+const DEFAULT_API_BASE = window.location.protocol === "file:"
+  ? "http://localhost:8092/api/v1"
+  : `${window.location.origin}/api/v1`;
+const API_BASE = localStorage.getItem("researchOsApiBase") || DEFAULT_API_BASE;
+
+function absoluteApiUrl(path) {
+  if (!path) return "";
+  if (/^https?:\/\//i.test(path) || path.startsWith("data:")) return path;
+  const apiUrl = new URL(API_BASE, window.location.href);
+  return new URL(path, apiUrl.origin).toString();
+}
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll("\"", "&quot;")
+    .replaceAll("'", "&#39;");
+}
 
 const routes = [
   { id: "research", label: "学术调研", icon: "book", badge: "5" },
@@ -105,15 +132,20 @@ async function apiRequest(path, options = {}) {
   const headers = { ...(options.headers || {}) };
   if (!(options.body instanceof FormData)) headers["Content-Type"] = "application/json";
   if (state.token) headers.Authorization = `Bearer ${state.token}`;
-  const response = await fetch(`${API_BASE}${path}`, { ...options, headers });
-  const payload = await response.json().catch(() => ({ success: false, message: "服务响应格式错误" }));
+  let response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  } catch (error) {
+    throw new Error(`Failed to connect backend: ${API_BASE}`);
+  }
+  const payload = await response.json().catch(() => ({ success: false, message: "Service response format error" }));
   if (!response.ok || payload.success === false) {
     if (response.status === 401) {
       localStorage.removeItem("researchOsToken");
       state.token = "";
       state.isLoggedIn = false;
     }
-    throw new Error(payload.message || "请求失败");
+    throw new Error(payload.message || "Request failed");
   }
   return payload.data;
 }
@@ -224,7 +256,17 @@ function render() {
     renderLogin();
     return;
   }
-  renderShell();
+  try {
+    renderShell();
+  } catch (error) {
+    console.error("Render shell failed", error);
+    app.innerHTML = `
+      <main style="padding:24px;font-family:Arial,sans-serif">
+        <h2>UI render failed</h2>
+        <pre style="white-space:pre-wrap;background:#f4f4f4;padding:12px;border-radius:8px">${String(error && error.stack ? error.stack : error)}</pre>
+      </main>
+    `;
+  }
 }
 
 function renderLogin() {
@@ -415,6 +457,26 @@ function metricStrip(items) {
   `).join("")}</section>`;
 }
 
+function contextPanel(title, rows) {
+  const safeRows = Array.isArray(rows) ? rows : [];
+  const content = safeRows.length
+    ? safeRows.map((row) => {
+        const left = Array.isArray(row) ? row[0] : row?.left ?? "";
+        const right = Array.isArray(row) ? row[1] : row?.right ?? "";
+        return `<div class="list-row"><strong>${left}</strong><small>${right}</small></div>`;
+      }).join("")
+    : '<div class="empty">No data</div>';
+
+  return `
+    <aside class="side-panel">
+      <article class="side-block">
+        <h3>${title}</h3>
+        <div class="list">${content}</div>
+      </article>
+    </aside>
+  `;
+}
+
 function researchPage() {
   const papers = state.researchPapers.length
     ? state.researchPapers.map((paper) => ({
@@ -515,6 +577,14 @@ function researchPage() {
       ])}
     </section>
   `;
+}
+
+function renderResearchHistory() {
+  const history = Array.isArray(state.history?.research) ? state.history.research : [];
+  if (!history.length) return '<div class="empty">No research history</div>';
+  return history
+    .map((item) => `<div class="list-row"><strong>${item.text}</strong><small>${item.time || ""}</small></div>`)
+    .join("");
 }
 
 function knowledgePage() {
@@ -786,75 +856,63 @@ function relaxPage() {
 }
 
 function profilePage() {
+  const profile = state.currentUser || {};
+  const avatarUrl = absoluteApiUrl(profile.avatarUrl || "");
+  const avatarStyle = avatarUrl ? " style=\"background-image:url(" + avatarUrl.replace(/[\"()]/g, "") + ");background-size:cover;background-position:center\"" : "";
+  const displayName = escapeHtml(profile.displayName || "Research Admin");
+  const bio = escapeHtml(profile.bio || profile.researchDirection || "\u80bf\u7624\u514d\u75ab\u3001\u5355\u7ec6\u80de\u5206\u6790\u3001\u77e5\u8bc6\u5e93\u9a71\u52a8\u7814\u7a76\u6d41\u7a0b\u3002");
+  const avatarName = avatarUrl ? "\u5df2\u4e0a\u4f20\u5934\u50cf" : "\u672a\u9009\u62e9\u6587\u4ef6";
+
   return `
     ${pageHeader("profile", `
-      <button class="button button-primary" id="save-profile">${icon("save")}保存</button>
-      <button class="button button-danger" data-action="logout">${icon("close")}退出登录</button>
+      <button class="button button-primary" id="save-profile">${icon("save")}\u4fdd\u5b58</button>
+      <button class="button button-danger" data-action="logout">${icon("close")}\u9000\u51fa\u767b\u5f55</button>
     `)}
     ${metricStrip([
-      { icon: "user", color: "var(--blue)", value: "1", label: "个人资料", note: "editable profile", delta: "active", progress: "76%" },
-      { icon: "upload", color: "var(--green)", value: "头像", label: "上传头像", note: "avatar upload", delta: "ready", progress: "62%" },
-      { icon: "link", color: "var(--teal)", value: "2", label: "账号关联", note: "wechat / feishu", delta: "ready", progress: "45%" },
-      { icon: "save", color: "var(--orange)", value: "保存", label: "资料保存", note: "profile save", delta: "ready", progress: "50%" },
-      { icon: "close", color: "var(--red)", value: "退出", label: "退出登录", note: "account sign out", delta: "secure", progress: "28%" }
+      { icon: "user", color: "var(--blue)", value: "1", label: "\u4e2a\u4eba\u8d44\u6599", note: "editable profile", delta: "active", progress: "76%" },
+      { icon: "upload", color: "var(--green)", value: "\u5934\u50cf", label: "\u4e0a\u4f20\u5934\u50cf", note: "avatar upload", delta: "ready", progress: "62%" },
+      { icon: "link", color: "var(--teal)", value: "2", label: "\u8d26\u53f7\u5173\u8054", note: "wechat / feishu", delta: "ready", progress: "45%" },
+      { icon: "save", color: "var(--orange)", value: "\u4fdd\u5b58", label: "\u8d44\u6599\u4fdd\u5b58", note: "profile save", delta: "ready", progress: "50%" },
+      { icon: "close", color: "var(--red)", value: "\u9000\u51fa", label: "\u9000\u51fa\u767b\u5f55", note: "account sign out", delta: "secure", progress: "28%" }
     ])}
     <section class="dashboard-grid">
       <article class="panel">
-        <div class="panel-header"><div class="panel-title">${icon("user")}账户设置</div></div>
+        <div class="panel-header"><div class="panel-title">${icon("user")}\u8d26\u6237\u8bbe\u7f6e</div></div>
         <div class="panel-body">
           <div class="profile-grid">
             <div>
-              <div class="profile-avatar">R</div>
+              <div class="profile-avatar" id="profile-avatar-preview"${avatarStyle}>${avatarUrl ? "" : "R"}</div>
               <div class="form-grid" style="margin-top:22px">
-                <label>昵称<input class="input" id="profile-name" value="Research Admin" /></label>
-                <label>头像文件<input class="input" id="profile-avatar" placeholder="avatar.png" /></label>
-                <label class="full">研究方向<textarea class="textarea" id="profile-bio">肿瘤免疫、单细胞分析、知识库驱动研究流程。</textarea></label>
+                <label>\u6635\u79f0<input class="input" id="profile-name" value="${displayName}" /></label>
+                <label>\u5934\u50cf\u6587\u4ef6<input class="input" id="profile-avatar-name" value="${avatarName}" readonly /></label>
+                <input id="profile-avatar-file" type="file" accept="image/jpeg,image/png,image/webp,image/gif" style="display:none" />
+                <label class="full">\u7814\u7a76\u65b9\u5411<textarea class="textarea" id="profile-bio">${bio}</textarea></label>
               </div>
               <div class="toolbar" style="margin-top:16px">
-                <button class="button" id="upload-avatar">${icon("upload")}上传头像</button>
-                <button class="button button-primary" id="save-profile-inline">${icon("save")}保存</button>
+                <button class="button" id="upload-avatar">${icon("upload")}\u4e0a\u4f20\u5934\u50cf</button>
+                <button class="button button-primary" id="save-profile-inline">${icon("save")}\u4fdd\u5b58</button>
               </div>
             </div>
             <aside class="side-panel">
               <div class="side-block">
-                <h3>关联账号</h3>
+                <h3>\u5173\u8054\u8d26\u53f7</h3>
                 <div class="list">
-                  <div class="list-row"><strong>微信</strong><button class="button mini-button" id="connect-wechat">${icon("link")}关联</button></div>
-                  <div class="list-row"><strong>飞书</strong><button class="button mini-button" id="connect-feishu">${icon("link")}关联</button></div>
+                  <div class="list-row"><strong>\u5fae\u4fe1</strong><button class="button mini-button" id="connect-wechat">${icon("link")}\u5173\u8054</button></div>
+                  <div class="list-row"><strong>\u98de\u4e66</strong><button class="button mini-button" id="connect-feishu">${icon("link")}\u5173\u8054</button></div>
                 </div>
               </div>
               <div class="side-block">
-                <h3>登录状态</h3>
-                <button class="button button-danger" id="logout-profile">${icon("close")}退出登录</button>
+                <h3>\u767b\u5f55\u72b6\u6001</h3>
+                <button class="button button-danger" id="logout-profile">${icon("close")}\u9000\u51fa\u767b\u5f55</button>
               </div>
             </aside>
           </div>
         </div>
       </article>
-      ${contextPanel("Account", [["资料编辑", "Ready"], ["微信", "未关联"], ["飞书", "未关联"]])}
+      ${contextPanel("Account", [["\u8d44\u6599\u7f16\u8f91", "Ready"], ["\u5fae\u4fe1", "\u672a\u5173\u8054"], ["\u98de\u4e66", "\u672a\u5173\u8054"]])}
     </section>
   `;
 }
-
-function contextPanel(title, rows) {
-  return `
-    <aside class="side-panel">
-      <div class="side-block">
-        <h3>${title}</h3>
-        <div class="list">
-          ${rows.length ? rows.map(([name, note]) => `<div class="list-row"><strong>${name}</strong><small>${note}</small></div>`).join("") : '<div class="empty">暂无记录</div>'}
-        </div>
-      </div>
-    </aside>
-  `;
-}
-
-function renderResearchHistory() {
-  return state.history.research.length
-    ? state.history.research.map((item) => `<div class="list-row"><strong>${item.text}</strong><small>${item.time}</small></div>`).join("")
-    : '<div class="empty">暂无历史搜索</div>';
-}
-
 function wireShell() {
   document.querySelectorAll("[data-route]").forEach((button) => {
     button.addEventListener("click", () => {
@@ -1268,32 +1326,56 @@ function wireRelax() {
 function wireProfile() {
   const save = async () => {
     const name = document.getElementById("profile-name")?.value.trim();
-    if (!name) return toast("昵称不能为空");
+    if (!name) return toast("\u6635\u79f0\u4e0d\u80fd\u4e3a\u7a7a");
     const bio = document.getElementById("profile-bio")?.value.trim() || "";
-    const avatarUrl = document.getElementById("profile-avatar")?.value.trim() || "";
     try {
       const data = await apiRequest("/me/profile", {
         method: "PUT",
-        body: JSON.stringify({ displayName: name, bio, avatarUrl })
+        body: JSON.stringify({ displayName: name, bio })
       });
       state.currentUser = data.profile;
-      toast("资料保存成功");
+      toast("\u8d44\u6599\u4fdd\u5b58\u6210\u529f");
     } catch (error) {
       toast(error.message);
     }
   };
+
+  const uploadAvatar = async (file) => {
+    if (!file) return;
+    if (file.size > 1024 * 1024) return toast("\u5934\u50cf\u6587\u4ef6\u4e0d\u80fd\u8d85\u8fc7 1MB");
+    if (!/^image\/(jpeg|png|webp|gif)$/.test(file.type)) return toast("\u5934\u50cf\u4ec5\u652f\u6301 JPG\u3001PNG\u3001WEBP\u3001GIF");
+
+    const form = new FormData();
+    form.append("file", file);
+    try {
+      const data = await apiRequest("/me/avatar", { method: "POST", body: form });
+      state.currentUser = { ...(state.currentUser || {}), avatarUrl: data.avatarUrl };
+      const input = document.getElementById("profile-avatar-name");
+      if (input) input.value = file.name;
+      const preview = document.getElementById("profile-avatar-preview");
+      if (preview) {
+        preview.textContent = "";
+        preview.style.backgroundImage = "url(" + absoluteApiUrl(data.avatarUrl).replace(/[\"()]/g, "") + ")";
+        preview.style.backgroundSize = "cover";
+        preview.style.backgroundPosition = "center";
+      }
+      toast("\u5934\u50cf\u4e0a\u4f20\u6210\u529f");
+    } catch (error) {
+      toast(error.message);
+    }
+  };
+
   document.getElementById("save-profile")?.addEventListener("click", save);
   document.getElementById("save-profile-inline")?.addEventListener("click", save);
 
-  document.getElementById("upload-avatar")?.addEventListener("click", () => {
-    const filename = document.getElementById("profile-avatar").value.trim();
-    if (!filename) return toast("请输入头像文件名");
-    save();
-  });
+  const fileInput = document.getElementById("profile-avatar-file");
+  document.getElementById("upload-avatar")?.addEventListener("click", () => fileInput?.click());
+  fileInput?.addEventListener("change", () => uploadAvatar(fileInput.files?.[0]));
+
   document.getElementById("connect-wechat")?.addEventListener("click", async () => {
     try {
       await apiRequest("/me/oauth/wechat", { method: "POST", body: JSON.stringify({}) });
-      toast("微信已关联");
+      toast("\u5fae\u4fe1\u5df2\u5173\u8054");
     } catch (error) {
       toast(error.message);
     }
@@ -1301,14 +1383,13 @@ function wireProfile() {
   document.getElementById("connect-feishu")?.addEventListener("click", async () => {
     try {
       await apiRequest("/me/oauth/feishu", { method: "POST", body: JSON.stringify({}) });
-      toast("飞书已关联");
+      toast("\u98de\u4e66\u5df2\u5173\u8054");
     } catch (error) {
       toast(error.message);
     }
   });
   document.getElementById("logout-profile")?.addEventListener("click", logout);
 }
-
 async function logout() {
   const ok = await confirmAction("退出登录", "确认退出当前账号？");
   if (!ok) return;

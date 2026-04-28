@@ -1,11 +1,94 @@
 package com.researchos.support;
 
 import com.researchos.dto.ApiDtos.*;
+import com.researchos.entity.*;
 import java.math.BigDecimal;
 import java.util.Map;
 
 public final class DtoMapper {
   private DtoMapper() {}
+
+  public static UserProfileDTO userProfile(UserEntity user, UserProfileEntity profile) {
+    return new UserProfileDTO(
+        user == null ? null : user.getId(),
+        user == null ? null : user.getUsername(),
+        user == null ? null : user.getDisplayName(),
+        user == null ? null : user.getEmail(),
+        user == null ? null : user.getRole(),
+        user == null ? null : user.getStatus(),
+        profile == null ? null : profile.getAvatarUrl(),
+        profile == null ? null : profile.getBio(),
+        profile == null ? null : profile.getResearchDirection()
+    );
+  }
+
+  public static OAuthAccountDTO oauth(OauthAccountEntity row) {
+    return new OAuthAccountDTO(row.getProvider(), row.getExternalUserId(), row.getDisplayName(), string(row.getLinkedAt()));
+  }
+
+  public static FolderDTO folder(KnowledgeFolderEntity row, Integer fileCount) {
+    return new FolderDTO(row.getId(), row.getName(), fileCount, string(row.getCreatedAt()), string(row.getUpdatedAt()));
+  }
+
+  public static KnowledgeFileDTO knowledgeFile(KnowledgeFileEntity row, String folderName) {
+    return new KnowledgeFileDTO(
+        row.getId(),
+        row.getFolderId(),
+        folderName,
+        row.getName(),
+        row.getFileType(),
+        row.getStoragePath(),
+        row.getSourceType(),
+        row.getSourceRef(),
+        row.getStatus(),
+        string(row.getCreatedAt()),
+        string(row.getUpdatedAt())
+    );
+  }
+
+  public static PaperDTO paper(PaperEntity row) {
+    return new PaperDTO(
+        row.getId(),
+        row.getTitle(),
+        row.getAuthors(),
+        row.getSource(),
+        row.getJournal(),
+        row.getPublishYear(),
+        row.getDoi(),
+        row.getUrl(),
+        row.getAbstractText(),
+        row.getStatus(),
+        string(row.getCreatedAt())
+    );
+  }
+
+  public static ResearchSearchHistoryDTO researchSearch(ResearchSearchEntity row) {
+    return new ResearchSearchHistoryDTO(row.getId(), row.getQueryText(), row.getSource(), row.getResultCount(), string(row.getCreatedAt()));
+  }
+
+  public static MindMapNodeDTO mindMapNode(MindMapNodeEntity row) {
+    return new MindMapNodeDTO(row.getId(), row.getLabel(), row.getNodeType(), row.getParentId(), row.getWeight(), string(row.getCreatedAt()));
+  }
+
+  public static WebSearchHistoryDTO webSearch(WebSearchEntity row) {
+    return new WebSearchHistoryDTO(row.getId(), row.getSource(), row.getQueryText(), row.getResultMd(), bool(row.getSaved()), string(row.getCreatedAt()));
+  }
+
+  public static AiToolDTO tool(AiToolEntity row) {
+    return new AiToolDTO(row.getId(), row.getName(), row.getDescription(), row.getUrl(), row.getCategory(), bool(row.getEnabled()), row.getSortNo());
+  }
+
+  public static PlannerTaskDTO task(PlannerTaskEntity row) {
+    return new PlannerTaskDTO(row.getId(), row.getTitle(), bool(row.getDone()), string(row.getDueDate()), row.getSortNo(), string(row.getCreatedAt()), string(row.getUpdatedAt()));
+  }
+
+  public static FocusSessionDTO focus(FocusSessionEntity row) {
+    return new FocusSessionDTO(row.getId(), row.getMode(), row.getPlannedSeconds(), row.getActualSeconds(), string(row.getStartedAt()), string(row.getEndedAt()), row.getStatus());
+  }
+
+  public static CheckinDTO checkin(PlannerCheckinEntity row) {
+    return new CheckinDTO(row.getId(), string(row.getCheckinDate()), row.getNote(), string(row.getCreatedAt()));
+  }
 
   public static UserProfileDTO userProfile(Map<String, Object> row) {
     return new UserProfileDTO(

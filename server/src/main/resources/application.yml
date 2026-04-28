@@ -4,18 +4,19 @@ server:
 spring:
   datasource:
     url: ${DB_URL:jdbc:mysql://localhost:3306/research_os?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false}
-    username: ${DB_USERNAME:root}
-    password: ${DB_PASSWORD:192969}
+    username: root
+    password: 192969
     driver-class-name: com.mysql.cj.jdbc.Driver
   servlet:
     multipart:
-      max-file-size: 50MB
-      max-request-size: 60MB
+      max-file-size: 1MB
+      max-request-size: 1MB
 
 research-os:
   jwt-secret: ${JWT_SECRET:change-this-secret-before-production}
   token-ttl-seconds: ${JWT_TTL_SECONDS:86400}
   upload-dir: ${UPLOAD_DIR:uploads}
+  max-avatar-bytes: ${MAX_AVATAR_BYTES:1048576}
   ai:
     provider: ${AI_PROVIDER:openai-compatible}
     base-url: ${AI_BASE_URL:}
@@ -30,3 +31,10 @@ springdoc:
     path: /api-docs
   swagger-ui:
     path: /swagger-ui.html
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+
+
+

@@ -1,19 +1,18 @@
 package com.researchos.service;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.researchos.config.ResearchOsProperties;
 import com.researchos.dto.ApiDtos.*;
+import com.researchos.entity.*;
+import com.researchos.mapper.*;
 import com.researchos.support.ApiException;
-import com.researchos.support.Db;
 import com.researchos.support.DtoMapper;
-import java.sql.PreparedStatement;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.support.GeneratedKeyHolder;
-import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.client.RestTemplate;
@@ -21,45 +20,105 @@ import org.springframework.web.util.UriComponentsBuilder;
 
 @Service
 public class ResearchService {
-  private final JdbcTemplate jdbc;
+  private final ResearchSearchMapper researchSearchMapper;
+  private final PaperMapper paperMapper;
+  private final ResearchSearchPaperMapper researchSearchPaperMapper;
+  private final PaperSummaryMapper paperSummaryMapper;
+  private final MindMapNodeMapper mindMapNodeMapper;
+  private final KnowledgeFolderMapper knowledgeFolderMapper;
+  private final KnowledgeFileMapper knowledgeFileMapper;
+  private final KnowledgeChunkMapper knowledgeChunkMapper;
   private final ResearchOsProperties properties;
   private final AiGateway aiGateway;
   private final RestTemplate restTemplate = new RestTemplate();
 
-  public ResearchService(JdbcTemplate jdbc, ResearchOsProperties properties, AiGateway aiGateway) {
-    this.jdbc = jdbc;
+  public ResearchService(
+      ResearchSearchMapper researchSearchMapper,
+      PaperMapper paperMapper,
+      ResearchSearchPaperMapper researchSearchPaperMapper,
+      PaperSummaryMapper paperSummaryMapper,
+      MindMapNodeMapper mindMapNodeMapper,
+      KnowledgeFolderMapper knowledgeFolderMapper,
+      KnowledgeFileMapper knowledgeFileMapper,
+      KnowledgeChunkMapper knowledgeChunkMapper,
+      ResearchOsProperties properties,
+      AiGateway aiGateway) {
+    this.researchSearchMapper = researchSearchMapper;
+    this.paperMapper = paperMapper;
+    this.researchSearchPaperMapper = researchSearchPaperMapper;
+    this.paperSummaryMapper = paperSummaryMapper;
+    this.mindMapNodeMapper = mindMapNodeMapper;
+    this.knowledgeFolderMapper = knowledgeFolderMapper;
+    this.knowledgeFileMapper = knowledgeFileMapper;
+    this.knowledgeChunkMapper = knowledgeChunkMapper;
     this.properties = properties;
     this.aiGateway = aiGateway;
   }
 
   @Transactional
   public ResearchSearchResponse search(Long userId, ResearchSearchRequest request) {
-    Long searchId = createSearch(userId, request.queryText());
+    ResearchSearchEntity search = new ResearchSearchEntity();
+    search.setUserId(userId);
+    search.setQueryText(request.queryText());
+    search.setSource("academic");
+    search.setResultCount(0);
+    researchSearchMapper.insert(search);
+
     List<Map<String, Object>> rawPapers = loadAcademicPapers(request.queryText());
     List<PaperDTO> saved = new ArrayList<>();
     for (int i = 0; i < rawPapers.size(); i++) {
       long paperId = savePaper(rawPapers.get(i));
-      jdbc.update("INSERT IGNORE INTO research_search_papers (search_id, paper_id, rank_no) VALUES (?, ?, ?)", searchId, paperId, i + 1);
+      try {
+        ResearchSearchPaperEntity relation = new ResearchSearchPaperEntity();
+        relation.setSearchId(search.getId());
+        relation.setPaperId(paperId);
+        relation.setRankNo(i + 1);
+        researchSearchPaperMapper.insert(relation);
+      } catch (DataIntegrityViolationException ignored) {
+      }
       saved.add(paperById(paperId));
     }
-    jdbc.update("UPDATE research_searches SET result_count = ? WHERE id = ?", saved.size(), searchId);
-    return new ResearchSearchResponse(searchId, saved);
+
+    researchSearchMapper.update(
+        null,
+        new LambdaUpdateWrapper<ResearchSearchEntity>()
+            .set(ResearchSearchEntity::getResultCount, saved.size())
+            .eq(ResearchSearchEntity::getId, search.getId()));
+
+    return new ResearchSearchResponse(search.getId(), saved);
   }
 
   public ResearchDashboardResponse list(Long userId) {
-    List<ResearchSearchHistoryDTO> searches = jdbc.query("SELECT * FROM research_searches WHERE user_id = ? ORDER BY created_at DESC LIMIT 20",
-        (rs, rowNum) -> DtoMapper.researchSearch(Db.row(rs)), userId);
-    List<PaperDTO> papers = jdbc.query("SELECT * FROM papers ORDER BY created_at DESC LIMIT 50", (rs, rowNum) -> DtoMapper.paper(Db.row(rs)));
+    List<ResearchSearchHistoryDTO> searches = researchSearchMapper.selectList(new LambdaQueryWrapper<ResearchSearchEntity>()
+            .eq(ResearchSearchEntity::getUserId, userId)
+            .orderByDesc(ResearchSearchEntity::getCreatedAt)
+            .last("LIMIT 20"))
+        .stream()
+        .map(DtoMapper::researchSearch)
+        .toList();
+
+    List<PaperDTO> papers = paperMapper.selectList(new LambdaQueryWrapper<PaperEntity>()
+            .orderByDesc(PaperEntity::getCreatedAt)
+            .last("LIMIT 50"))
+        .stream()
+        .map(DtoMapper::paper)
+        .toList();
+
     return new ResearchDashboardResponse(searches, papers);
   }
 
   @Transactional
   public SummaryResponse summarize(Long userId, Long paperId) {
     PaperDTO paper = paperById(paperId);
-    String summary = aiGateway.complete("你是严谨的学术论文总结助手，输出 Markdown，包含研究问题、方法、关键发现、局限性和可复现实验建议。",
-        "标题：" + paper.title() + "\n来源：" + paper.source() + "\n摘要：" + nullToEmpty(paper.abstractText()));
-    jdbc.update("INSERT INTO paper_summaries (paper_id, user_id, summary_md, model_name) VALUES (?, ?, ?, ?)",
-        paperId, userId, summary, aiGateway.modelName());
+    String summary = aiGateway.complete(
+        "You are an academic paper summarizer. Output Markdown with problem, method, key findings, limitations, and reproducibility suggestions.",
+        "Title: " + paper.title() + "\nSource: " + paper.source() + "\nAbstract: " + nullToEmpty(paper.abstractText()));
+    PaperSummaryEntity entity = new PaperSummaryEntity();
+    entity.setPaperId(paperId);
+    entity.setUserId(userId);
+    entity.setSummaryMd(summary);
+    entity.setModelName(aiGateway.modelName());
+    paperSummaryMapper.insert(entity);
     return new SummaryResponse(paperId, summary);
   }
 
@@ -67,34 +126,34 @@ public class ResearchService {
   public AddToKnowledgeResponse addToKnowledge(Long userId, Long paperId) {
     PaperDTO paper = paperById(paperId);
     Long folderId = ensureDefaultFolder(userId);
-    jdbc.update("""
-        INSERT INTO knowledge_files (user_id, folder_id, name, file_type, source_type, source_ref, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, userId, folderId, safeTitle(paper.title()) + ".md", "MD", "paper", String.valueOf(paperId), "INDEXED");
-    Long fileId = jdbc.queryForObject("SELECT LAST_INSERT_ID()", Long.class);
-    String content = "# " + paper.title() + "\n\n" + nullToEmpty(paper.abstractText()) + "\n\nSource: " + nullToEmpty(paper.url());
-    jdbc.update("INSERT INTO knowledge_chunks (file_id, chunk_index, content) VALUES (?, ?, ?)", fileId, 0, content);
-    return new AddToKnowledgeResponse(fileId, folderId);
+
+    KnowledgeFileEntity file = new KnowledgeFileEntity();
+    file.setUserId(userId);
+    file.setFolderId(folderId);
+    file.setName(safeTitle(paper.title()) + ".md");
+    file.setFileType("MD");
+    file.setSourceType("paper");
+    file.setSourceRef(String.valueOf(paperId));
+    file.setStatus("INDEXED");
+    knowledgeFileMapper.insert(file);
+
+    KnowledgeChunkEntity chunk = new KnowledgeChunkEntity();
+    chunk.setFileId(file.getId());
+    chunk.setChunkIndex(0);
+    chunk.setContent("# " + paper.title() + "\n\n" + nullToEmpty(paper.abstractText()) + "\n\nSource: " + nullToEmpty(paper.url()));
+    knowledgeChunkMapper.insert(chunk);
+    return new AddToKnowledgeResponse(file.getId(), folderId);
   }
 
   public MindMapResponse mindMap(Long userId) {
-    List<MindMapNodeDTO> nodes = jdbc.query("SELECT * FROM mind_map_nodes WHERE user_id = ? ORDER BY weight DESC, id DESC LIMIT 80",
-        (rs, rowNum) -> DtoMapper.mindMapNode(Db.row(rs)), userId);
+    List<MindMapNodeDTO> nodes = mindMapNodeMapper.selectList(new LambdaQueryWrapper<MindMapNodeEntity>()
+            .eq(MindMapNodeEntity::getUserId, userId)
+            .orderByDesc(MindMapNodeEntity::getWeight, MindMapNodeEntity::getId)
+            .last("LIMIT 80"))
+        .stream()
+        .map(DtoMapper::mindMapNode)
+        .toList();
     return new MindMapResponse(nodes);
-  }
-
-  private Long createSearch(Long userId, String query) {
-    KeyHolder keyHolder = new GeneratedKeyHolder();
-    jdbc.update(connection -> {
-      PreparedStatement ps = connection.prepareStatement(
-          "INSERT INTO research_searches (user_id, query_text, source) VALUES (?, ?, ?)",
-          Statement.RETURN_GENERATED_KEYS);
-      ps.setLong(1, userId);
-      ps.setString(2, query);
-      ps.setString(3, "academic");
-      return ps;
-    }, keyHolder);
-    return keyHolder.getKey().longValue();
   }
 
   @SuppressWarnings("unchecked")
@@ -146,37 +205,37 @@ public class ResearchService {
   }
 
   private long savePaper(Map<String, Object> paper) {
-    KeyHolder keyHolder = new GeneratedKeyHolder();
-    jdbc.update(connection -> {
-      PreparedStatement ps = connection.prepareStatement("""
-          INSERT INTO papers (title, authors, source, journal, publish_year, doi, url, abstract_text, status)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-          """, Statement.RETURN_GENERATED_KEYS);
-      ps.setString(1, value(paper, "title"));
-      ps.setString(2, value(paper, "authors"));
-      ps.setString(3, value(paper, "source"));
-      ps.setString(4, value(paper, "journal"));
-      ps.setObject(5, intOrNull(paper.get("publishYear")));
-      ps.setString(6, value(paper, "doi"));
-      ps.setString(7, value(paper, "url"));
-      ps.setString(8, value(paper, "abstractText"));
-      ps.setString(9, "PENDING");
-      return ps;
-    }, keyHolder);
-    return keyHolder.getKey().longValue();
+    PaperEntity entity = new PaperEntity();
+    entity.setTitle(value(paper, "title"));
+    entity.setAuthors(value(paper, "authors"));
+    entity.setSource(value(paper, "source"));
+    entity.setJournal(value(paper, "journal"));
+    entity.setPublishYear(intOrNull(paper.get("publishYear")));
+    entity.setDoi(value(paper, "doi"));
+    entity.setUrl(value(paper, "url"));
+    entity.setAbstractText(value(paper, "abstractText"));
+    entity.setStatus("PENDING");
+    paperMapper.insert(entity);
+    return entity.getId();
   }
 
   private PaperDTO paperById(Long paperId) {
-    List<PaperDTO> rows = jdbc.query("SELECT * FROM papers WHERE id = ?", (rs, rowNum) -> DtoMapper.paper(Db.row(rs)), paperId);
-    if (rows.isEmpty()) throw new ApiException(HttpStatus.NOT_FOUND, "论文不存在");
-    return rows.get(0);
+    PaperEntity row = paperMapper.selectById(paperId);
+    if (row == null) throw new ApiException(HttpStatus.NOT_FOUND, "Paper not found");
+    return DtoMapper.paper(row);
   }
 
   private Long ensureDefaultFolder(Long userId) {
-    List<Long> ids = jdbc.query("SELECT id FROM knowledge_folders WHERE user_id = ? ORDER BY id LIMIT 1", (rs, rowNum) -> rs.getLong(1), userId);
-    if (!ids.isEmpty()) return ids.get(0);
-    jdbc.update("INSERT INTO knowledge_folders (user_id, name) VALUES (?, ?)", userId, "默认知识库");
-    return jdbc.queryForObject("SELECT LAST_INSERT_ID()", Long.class);
+    KnowledgeFolderEntity folder = knowledgeFolderMapper.selectOne(new LambdaQueryWrapper<KnowledgeFolderEntity>()
+        .eq(KnowledgeFolderEntity::getUserId, userId)
+        .orderByAsc(KnowledgeFolderEntity::getId)
+        .last("LIMIT 1"));
+    if (folder != null) return folder.getId();
+    KnowledgeFolderEntity entity = new KnowledgeFolderEntity();
+    entity.setUserId(userId);
+    entity.setName("默认知识库");
+    knowledgeFolderMapper.insert(entity);
+    return entity.getId();
   }
 
   private String firstString(List<?> values, String fallback) {

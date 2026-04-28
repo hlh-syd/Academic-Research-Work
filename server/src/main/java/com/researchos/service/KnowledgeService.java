@@ -1,71 +1,105 @@
 package com.researchos.service;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.researchos.dto.ApiDtos.*;
+import com.researchos.entity.*;
+import com.researchos.mapper.*;
 import com.researchos.support.ApiException;
-import com.researchos.support.Db;
 import com.researchos.support.DtoMapper;
 import java.util.List;
+import java.util.Map;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class KnowledgeService {
-  private final JdbcTemplate jdbc;
+  private final KnowledgeFolderMapper knowledgeFolderMapper;
+  private final KnowledgeFileMapper knowledgeFileMapper;
+  private final KnowledgeChunkMapper knowledgeChunkMapper;
+  private final KnowledgeQaRecordMapper knowledgeQaRecordMapper;
   private final AiGateway aiGateway;
 
-  public KnowledgeService(JdbcTemplate jdbc, AiGateway aiGateway) {
-    this.jdbc = jdbc;
+  public KnowledgeService(
+      KnowledgeFolderMapper knowledgeFolderMapper,
+      KnowledgeFileMapper knowledgeFileMapper,
+      KnowledgeChunkMapper knowledgeChunkMapper,
+      KnowledgeQaRecordMapper knowledgeQaRecordMapper,
+      AiGateway aiGateway) {
+    this.knowledgeFolderMapper = knowledgeFolderMapper;
+    this.knowledgeFileMapper = knowledgeFileMapper;
+    this.knowledgeChunkMapper = knowledgeChunkMapper;
+    this.knowledgeQaRecordMapper = knowledgeQaRecordMapper;
     this.aiGateway = aiGateway;
   }
 
   public List<FolderDTO> folders(Long userId) {
-    return jdbc.query("""
-        SELECT f.*, COUNT(kf.id) AS file_count
-        FROM knowledge_folders f LEFT JOIN knowledge_files kf ON kf.folder_id = f.id
-        WHERE f.user_id = ?
-        GROUP BY f.id
-        ORDER BY f.created_at DESC
-        """, (rs, rowNum) -> DtoMapper.folder(Db.row(rs)), userId);
+    return knowledgeFolderMapper.listWithFileCount(userId).stream()
+        .map(map -> new FolderDTO(
+            DtoMapper.longValue(map.get("id")),
+            DtoMapper.string(map.get("name")),
+            DtoMapper.intValue(map.get("fileCount")),
+            DtoMapper.string(map.get("createdAt")),
+            DtoMapper.string(map.get("updatedAt"))))
+        .toList();
   }
 
   @Transactional
   public FolderDTO createFolder(Long userId, FolderRequest request) {
     try {
-      jdbc.update("INSERT INTO knowledge_folders (user_id, name) VALUES (?, ?)", userId, request.name());
-      return folderById(jdbc.queryForObject("SELECT LAST_INSERT_ID()", Long.class), userId);
+      KnowledgeFolderEntity entity = new KnowledgeFolderEntity();
+      entity.setUserId(userId);
+      entity.setName(request.name());
+      knowledgeFolderMapper.insert(entity);
+      return folderById(entity.getId(), userId);
     } catch (DataIntegrityViolationException ex) {
-      throw new ApiException(HttpStatus.CONFLICT, "文件夹名称已存在");
+      throw new ApiException(HttpStatus.CONFLICT, "Folder name already exists");
     }
   }
 
   @Transactional
   public FolderDTO renameFolder(Long userId, Long folderId, FolderRequest request) {
-    int updated = jdbc.update("UPDATE knowledge_folders SET name = ? WHERE id = ? AND user_id = ?", request.name(), folderId, userId);
-    if (updated == 0) throw new ApiException(HttpStatus.NOT_FOUND, "文件夹不存在");
+    int updated = knowledgeFolderMapper.update(
+        null,
+        new LambdaUpdateWrapper<KnowledgeFolderEntity>()
+            .set(KnowledgeFolderEntity::getName, request.name())
+            .eq(KnowledgeFolderEntity::getId, folderId)
+            .eq(KnowledgeFolderEntity::getUserId, userId));
+    if (updated == 0) throw new ApiException(HttpStatus.NOT_FOUND, "Folder not found");
     return folderById(folderId, userId);
   }
 
   @Transactional
   public DeleteResponse deleteFolder(Long userId, Long folderId) {
-    Integer fileCount = jdbc.queryForObject("SELECT COUNT(*) FROM knowledge_files WHERE folder_id = ?", Integer.class, folderId);
-    if (fileCount != null && fileCount > 0) {
-      throw new ApiException(HttpStatus.CONFLICT, "文件夹下仍有文件，请先删除文件");
+    long fileCount = knowledgeFileMapper.selectCount(new LambdaQueryWrapper<KnowledgeFileEntity>()
+        .eq(KnowledgeFileEntity::getFolderId, folderId));
+    if (fileCount > 0) {
+      throw new ApiException(HttpStatus.CONFLICT, "Folder is not empty");
     }
-    int deleted = jdbc.update("DELETE FROM knowledge_folders WHERE id = ? AND user_id = ?", folderId, userId);
-    if (deleted == 0) throw new ApiException(HttpStatus.NOT_FOUND, "文件夹不存在");
+    int deleted = knowledgeFolderMapper.delete(new LambdaQueryWrapper<KnowledgeFolderEntity>()
+        .eq(KnowledgeFolderEntity::getId, folderId)
+        .eq(KnowledgeFolderEntity::getUserId, userId));
+    if (deleted == 0) throw new ApiException(HttpStatus.NOT_FOUND, "Folder not found");
     return new DeleteResponse(true);
   }
 
   public List<KnowledgeFileDTO> files(Long userId) {
-    return jdbc.query("""
-        SELECT kf.*, f.name AS folder_name
-        FROM knowledge_files kf JOIN knowledge_folders f ON f.id = kf.folder_id
-        WHERE kf.user_id = ?
-        ORDER BY kf.created_at DESC
-        """, (rs, rowNum) -> DtoMapper.knowledgeFile(Db.row(rs)), userId);
+    return knowledgeFileMapper.listWithFolderName(userId).stream()
+        .map(map -> new KnowledgeFileDTO(
+            DtoMapper.longValue(map.get("id")),
+            DtoMapper.longValue(map.get("folderId")),
+            DtoMapper.string(map.get("folderName")),
+            DtoMapper.string(map.get("name")),
+            DtoMapper.string(map.get("fileType")),
+            DtoMapper.string(map.get("storagePath")),
+            DtoMapper.string(map.get("sourceType")),
+            DtoMapper.string(map.get("sourceRef")),
+            DtoMapper.string(map.get("status")),
+            DtoMapper.string(map.get("createdAt")),
+            DtoMapper.string(map.get("updatedAt"))))
+        .toList();
   }
 
   @Transactional
@@ -73,42 +107,45 @@ public class KnowledgeService {
     Long folderId = request.folderId() == null ? ensureDefaultFolder(userId) : request.folderId();
     ensureFolderOwned(userId, folderId);
     String type = request.name().contains(".") ? request.name().substring(request.name().lastIndexOf('.') + 1).toUpperCase() : "FILE";
-    jdbc.update("""
-        INSERT INTO knowledge_files (user_id, folder_id, name, file_type, source_type, status)
-        VALUES (?, ?, ?, ?, ?, ?)
-        """, userId, folderId, request.name(), type, "upload", "INDEXED");
-    Long fileId = jdbc.queryForObject("SELECT LAST_INSERT_ID()", Long.class);
-    String content = request.content() == null || request.content().isBlank() ? request.name() : request.content();
-    jdbc.update("INSERT INTO knowledge_chunks (file_id, chunk_index, content) VALUES (?, ?, ?)", fileId, 0, content);
-    return fileById(fileId, userId);
+
+    KnowledgeFileEntity file = new KnowledgeFileEntity();
+    file.setUserId(userId);
+    file.setFolderId(folderId);
+    file.setName(request.name());
+    file.setFileType(type);
+    file.setSourceType("upload");
+    file.setStatus("INDEXED");
+    knowledgeFileMapper.insert(file);
+
+    KnowledgeChunkEntity chunk = new KnowledgeChunkEntity();
+    chunk.setFileId(file.getId());
+    chunk.setChunkIndex(0);
+    chunk.setContent(request.content() == null || request.content().isBlank() ? request.name() : request.content());
+    knowledgeChunkMapper.insert(chunk);
+    return fileById(file.getId(), userId);
   }
 
   @Transactional
   public DeleteResponse deleteFile(Long userId, Long fileId) {
-    int deleted = jdbc.update("DELETE FROM knowledge_files WHERE id = ? AND user_id = ?", fileId, userId);
-    if (deleted == 0) throw new ApiException(HttpStatus.NOT_FOUND, "文件不存在");
+    int deleted = knowledgeFileMapper.delete(new LambdaQueryWrapper<KnowledgeFileEntity>()
+        .eq(KnowledgeFileEntity::getId, fileId)
+        .eq(KnowledgeFileEntity::getUserId, userId));
+    if (deleted == 0) throw new ApiException(HttpStatus.NOT_FOUND, "File not found");
     return new DeleteResponse(true);
   }
 
   @Transactional
   public BatchDeleteResponse batchDelete(Long userId, BatchDeleteRequest request) {
-    int deleted = 0;
-    for (Long fileId : request.ids()) {
-      deleted += jdbc.update("DELETE FROM knowledge_files WHERE id = ? AND user_id = ?", fileId, userId);
-    }
+    int deleted = knowledgeFileMapper.delete(new LambdaQueryWrapper<KnowledgeFileEntity>()
+        .in(KnowledgeFileEntity::getId, request.ids())
+        .eq(KnowledgeFileEntity::getUserId, userId));
     return new BatchDeleteResponse(deleted);
   }
 
   public KnowledgeSearchResponse search(Long userId, KnowledgeSearchRequest request) {
-    List<KnowledgeSearchMatch> matches = jdbc.query("""
-        SELECT kf.id AS file_id, kf.name, kc.chunk_index, kc.content,
-               MATCH(kc.content) AGAINST (? IN NATURAL LANGUAGE MODE) AS score
-        FROM knowledge_chunks kc
-        JOIN knowledge_files kf ON kf.id = kc.file_id
-        WHERE kf.user_id = ? AND (MATCH(kc.content) AGAINST (? IN NATURAL LANGUAGE MODE) OR kc.content LIKE CONCAT('%', ?, '%'))
-        ORDER BY score DESC, kf.created_at DESC
-        LIMIT 20
-        """, (rs, rowNum) -> DtoMapper.knowledgeMatch(Db.row(rs)), request.queryText(), userId, request.queryText(), request.queryText());
+    List<KnowledgeSearchMatch> matches = knowledgeChunkMapper.searchMatches(userId, request.queryText()).stream()
+        .map(DtoMapper::knowledgeMatch)
+        .toList();
     return new KnowledgeSearchResponse(matches);
   }
 
@@ -116,60 +153,75 @@ public class KnowledgeService {
   public KnowledgeAskResponse ask(Long userId, KnowledgeAskRequest request) {
     KnowledgeSearchResponse search = search(userId, new KnowledgeSearchRequest(request.question()));
     String context = search.matches().stream().limit(5).map(KnowledgeSearchMatch::content).reduce("", (a, b) -> a + "\n\n" + b);
-    if (context.isBlank()) {
-      throw new ApiException(HttpStatus.NOT_FOUND, "知识库中未找到可用于回答的内容");
-    }
-    String answer = aiGateway.complete("你是知识库问答助手。只能基于给定上下文回答，输出 Markdown。", "上下文：\n" + context + "\n\n问题：" + request.question());
-    jdbc.update("INSERT INTO knowledge_qa_records (user_id, question, answer_md, model_name) VALUES (?, ?, ?, ?)",
-        userId, request.question(), answer, aiGateway.modelName());
+    if (context.isBlank()) throw new ApiException(HttpStatus.NOT_FOUND, "No relevant knowledge found");
+    String answer = aiGateway.complete(
+        "You are a knowledge base QA assistant. Answer only from supplied context, in Markdown.",
+        "Context:\n" + context + "\n\nQuestion:\n" + request.question());
+    KnowledgeQaRecordEntity entity = new KnowledgeQaRecordEntity();
+    entity.setUserId(userId);
+    entity.setQuestion(request.question());
+    entity.setAnswerMd(answer);
+    entity.setModelName(aiGateway.modelName());
+    knowledgeQaRecordMapper.insert(entity);
     return new KnowledgeAskResponse(answer, search.matches());
   }
 
   public KnowledgeSummaryResponse summarize(Long userId) {
-    List<String> chunks = jdbc.query("""
-        SELECT kc.content
-        FROM knowledge_chunks kc JOIN knowledge_files kf ON kf.id = kc.file_id
-        WHERE kf.user_id = ?
-        ORDER BY kf.created_at DESC
-        LIMIT 20
-        """, (rs, rowNum) -> rs.getString(1), userId);
-    if (chunks.isEmpty()) {
-      throw new ApiException(HttpStatus.NOT_FOUND, "知识库暂无可总结内容");
-    }
-    String answer = aiGateway.complete("你是知识库总结助手，输出 Markdown。", "请总结以下知识库内容：\n" + String.join("\n\n", chunks));
+    List<String> chunks = knowledgeChunkMapper.recentChunksByUser(userId, 20);
+    if (chunks.isEmpty()) throw new ApiException(HttpStatus.NOT_FOUND, "Knowledge base is empty");
+    String answer = aiGateway.complete(
+        "You are a knowledge summarizer. Return concise Markdown sections.",
+        "Summarize the following content:\n" + String.join("\n\n", chunks));
     return new KnowledgeSummaryResponse(answer);
   }
 
   private Long ensureDefaultFolder(Long userId) {
-    List<Long> ids = jdbc.query("SELECT id FROM knowledge_folders WHERE user_id = ? ORDER BY id LIMIT 1", (rs, rowNum) -> rs.getLong(1), userId);
-    if (!ids.isEmpty()) return ids.get(0);
-    jdbc.update("INSERT INTO knowledge_folders (user_id, name) VALUES (?, ?)", userId, "默认知识库");
-    return jdbc.queryForObject("SELECT LAST_INSERT_ID()", Long.class);
+    KnowledgeFolderEntity folder = knowledgeFolderMapper.selectOne(new LambdaQueryWrapper<KnowledgeFolderEntity>()
+        .eq(KnowledgeFolderEntity::getUserId, userId)
+        .orderByAsc(KnowledgeFolderEntity::getId)
+        .last("LIMIT 1"));
+    if (folder != null) return folder.getId();
+    KnowledgeFolderEntity entity = new KnowledgeFolderEntity();
+    entity.setUserId(userId);
+    entity.setName("默认知识库");
+    knowledgeFolderMapper.insert(entity);
+    return entity.getId();
   }
 
   private void ensureFolderOwned(Long userId, Long folderId) {
-    Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM knowledge_folders WHERE id = ? AND user_id = ?", Integer.class, folderId, userId);
-    if (count == null || count == 0) throw new ApiException(HttpStatus.NOT_FOUND, "文件夹不存在");
+    long count = knowledgeFolderMapper.selectCount(new LambdaQueryWrapper<KnowledgeFolderEntity>()
+        .eq(KnowledgeFolderEntity::getId, folderId)
+        .eq(KnowledgeFolderEntity::getUserId, userId));
+    if (count == 0) throw new ApiException(HttpStatus.NOT_FOUND, "Folder not found");
   }
 
   private FolderDTO folderById(Long folderId, Long userId) {
-    List<FolderDTO> rows = jdbc.query("""
-        SELECT f.*, COUNT(kf.id) AS file_count
-        FROM knowledge_folders f LEFT JOIN knowledge_files kf ON kf.folder_id = f.id
-        WHERE f.id = ? AND f.user_id = ?
-        GROUP BY f.id
-        """, (rs, rowNum) -> DtoMapper.folder(Db.row(rs)), folderId, userId);
-    if (rows.isEmpty()) throw new ApiException(HttpStatus.NOT_FOUND, "文件夹不存在");
-    return rows.get(0);
+    List<Map<String, Object>> rows = knowledgeFolderMapper.oneWithFileCount(folderId, userId);
+    if (rows.isEmpty()) throw new ApiException(HttpStatus.NOT_FOUND, "Folder not found");
+    Map<String, Object> map = rows.get(0);
+    return new FolderDTO(
+        DtoMapper.longValue(map.get("id")),
+        DtoMapper.string(map.get("name")),
+        DtoMapper.intValue(map.get("fileCount")),
+        DtoMapper.string(map.get("createdAt")),
+        DtoMapper.string(map.get("updatedAt")));
   }
 
   private KnowledgeFileDTO fileById(Long fileId, Long userId) {
-    List<KnowledgeFileDTO> rows = jdbc.query("""
-        SELECT kf.*, f.name AS folder_name
-        FROM knowledge_files kf JOIN knowledge_folders f ON f.id = kf.folder_id
-        WHERE kf.id = ? AND kf.user_id = ?
-        """, (rs, rowNum) -> DtoMapper.knowledgeFile(Db.row(rs)), fileId, userId);
-    if (rows.isEmpty()) throw new ApiException(HttpStatus.NOT_FOUND, "文件不存在");
-    return rows.get(0);
+    List<Map<String, Object>> rows = knowledgeFileMapper.oneWithFolderName(fileId, userId);
+    if (rows.isEmpty()) throw new ApiException(HttpStatus.NOT_FOUND, "File not found");
+    Map<String, Object> map = rows.get(0);
+    return new KnowledgeFileDTO(
+        DtoMapper.longValue(map.get("id")),
+        DtoMapper.longValue(map.get("folderId")),
+        DtoMapper.string(map.get("folderName")),
+        DtoMapper.string(map.get("name")),
+        DtoMapper.string(map.get("fileType")),
+        DtoMapper.string(map.get("storagePath")),
+        DtoMapper.string(map.get("sourceType")),
+        DtoMapper.string(map.get("sourceRef")),
+        DtoMapper.string(map.get("status")),
+        DtoMapper.string(map.get("createdAt")),
+        DtoMapper.string(map.get("updatedAt")));
   }
 }

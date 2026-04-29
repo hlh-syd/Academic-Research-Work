@@ -6,9 +6,11 @@ import com.researchos.config.ResearchOsProperties;
 import com.researchos.dto.ApiDtos.*;
 import com.researchos.entity.OauthAccountEntity;
 import com.researchos.entity.UserEntity;
+import com.researchos.entity.UserPreferenceEntity;
 import com.researchos.entity.UserProfileEntity;
 import com.researchos.mapper.OauthAccountMapper;
 import com.researchos.mapper.UserMapper;
+import com.researchos.mapper.UserPreferenceMapper;
 import com.researchos.mapper.UserProfileMapper;
 import com.researchos.security.JwtService;
 import com.researchos.support.ApiException;
@@ -33,24 +35,30 @@ public class AuthService {
 
   private final UserMapper userMapper;
   private final UserProfileMapper userProfileMapper;
+  private final UserPreferenceMapper userPreferenceMapper;
   private final OauthAccountMapper oauthAccountMapper;
   private final PasswordEncoder passwordEncoder;
   private final JwtService jwtService;
   private final ResearchOsProperties properties;
+  private final NotificationService notificationService;
 
   public AuthService(
       UserMapper userMapper,
       UserProfileMapper userProfileMapper,
+      UserPreferenceMapper userPreferenceMapper,
       OauthAccountMapper oauthAccountMapper,
       PasswordEncoder passwordEncoder,
       JwtService jwtService,
-      ResearchOsProperties properties) {
+      ResearchOsProperties properties,
+      NotificationService notificationService) {
     this.userMapper = userMapper;
     this.userProfileMapper = userProfileMapper;
+    this.userPreferenceMapper = userPreferenceMapper;
     this.oauthAccountMapper = oauthAccountMapper;
     this.passwordEncoder = passwordEncoder;
     this.jwtService = jwtService;
     this.properties = properties;
+    this.notificationService = notificationService;
   }
 
   @Transactional
@@ -63,12 +71,15 @@ public class AuthService {
       throw new ApiException(HttpStatus.UNAUTHORIZED, "Invalid username or password");
     }
     ensureProfile(user.getId());
+    ensurePreference(user.getId());
     return new LoginResponse(jwtService.issue(user.getId()), me(user.getId()));
   }
 
   public MeResponse me(Long userId) {
     UserEntity user = userMapper.selectById(userId);
     if (user == null) throw new ApiException(HttpStatus.NOT_FOUND, "User not found");
+    ensureProfile(userId);
+    ensurePreference(userId);
     UserProfileEntity profile = userProfileMapper.selectById(userId);
     List<OAuthAccountDTO> accounts = oauthAccountMapper.selectList(new LambdaQueryWrapper<OauthAccountEntity>()
             .eq(OauthAccountEntity::getUserId, userId)
@@ -95,7 +106,45 @@ public class AuthService {
             .set(UserProfileEntity::getResearchDirection, nullToEmpty(request.bio()))
             .set(avatarUrl != null, UserProfileEntity::getAvatarUrl, avatarUrl)
             .eq(UserProfileEntity::getUserId, userId));
+    notificationService.create(userId, "profile.updated", "Profile updated", "Your profile information was saved.", "profile", String.valueOf(userId), null);
     return me(userId);
+  }
+
+  public UserPreferenceDTO preferences(Long userId) {
+    ensurePreference(userId);
+    return DtoMapper.preference(userPreferenceMapper.selectById(userId));
+  }
+
+  @Transactional
+  public UserPreferenceDTO updatePreferences(Long userId, PreferenceUpdateRequest request) {
+    ensurePreference(userId);
+    String theme = normalizedTheme(request.theme());
+    userPreferenceMapper.update(
+        null,
+        new LambdaUpdateWrapper<UserPreferenceEntity>()
+            .set(theme != null, UserPreferenceEntity::getTheme, theme)
+            .set(request.notificationsEnabled() != null, UserPreferenceEntity::getNotificationsEnabled, boolInt(request.notificationsEnabled()))
+            .eq(UserPreferenceEntity::getUserId, userId));
+    return preferences(userId);
+  }
+
+  @Transactional
+  public PasswordChangeResponse changePassword(Long userId, PasswordChangeRequest request) {
+    UserEntity user = userMapper.selectById(userId);
+    if (user == null) throw new ApiException(HttpStatus.NOT_FOUND, "User not found");
+    if (!passwordEncoder.matches(request.currentPassword(), user.getPasswordHash())) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "Current password is incorrect");
+    }
+    if (request.currentPassword().equals(request.newPassword())) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "New password must be different");
+    }
+    userMapper.update(
+        null,
+        new LambdaUpdateWrapper<UserEntity>()
+            .set(UserEntity::getPasswordHash, passwordEncoder.encode(request.newPassword()))
+            .eq(UserEntity::getId, userId));
+    notificationService.create(userId, "security.password_changed", "Password changed", "Your account password was updated.", "profile", String.valueOf(userId), null);
+    return new PasswordChangeResponse(true);
   }
 
   @Transactional
@@ -174,6 +223,7 @@ public class AuthService {
       entity.setExternalUserId(externalUserId);
       entity.setDisplayName(displayName);
       oauthAccountMapper.insert(entity);
+      notificationService.create(userId, "oauth.linked", "Third-party account linked", "Linked " + normalized + " successfully.", "profile", normalized, null);
       return DtoMapper.oauth(entity);
     }
 
@@ -186,6 +236,7 @@ public class AuthService {
             .eq(OauthAccountEntity::getId, existing.getId()));
     existing.setExternalUserId(externalUserId);
     existing.setDisplayName(displayName);
+    notificationService.create(userId, "oauth.linked", "Third-party account linked", "Linked " + normalized + " successfully.", "profile", normalized, null);
     return DtoMapper.oauth(existing);
   }
 
@@ -205,6 +256,7 @@ public class AuthService {
     profile.setBio("Tumor immunology, single-cell analysis, knowledge-base-driven workflows.");
     profile.setResearchDirection("Tumor immunology, single-cell analysis, knowledge-base-driven workflows.");
     userProfileMapper.insert(profile);
+    ensurePreference(user.getId());
   }
 
   private void ensureProfile(Long userId) {
@@ -212,6 +264,17 @@ public class AuthService {
       UserProfileEntity profile = new UserProfileEntity();
       profile.setUserId(userId);
       userProfileMapper.insert(profile);
+    }
+  }
+
+  private void ensurePreference(Long userId) {
+    if (userPreferenceMapper.selectById(userId) == null) {
+      UserPreferenceEntity entity = new UserPreferenceEntity();
+      entity.setUserId(userId);
+      entity.setTheme("light");
+      entity.setNotificationsEnabled(1);
+      entity.setTimezone("Asia/Shanghai");
+      userPreferenceMapper.insert(entity);
     }
   }
 
@@ -230,6 +293,19 @@ public class AuthService {
 
   private String blankToNull(String value) {
     return value == null || value.isBlank() ? null : value;
+  }
+
+  private String normalizedTheme(String value) {
+    if (value == null || value.isBlank()) return null;
+    String theme = value.trim().toLowerCase();
+    if (!List.of("light", "dark").contains(theme)) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "Theme must be light or dark");
+    }
+    return theme;
+  }
+
+  private Integer boolInt(Boolean value) {
+    return value != null && value ? 1 : 0;
   }
 
   public record AvatarFile(Resource resource, MediaType mediaType, long contentLength) {}

@@ -15,6 +15,9 @@ public class MindMapNodeEntity {
   @TableField("user_id")
   private Long userId;
 
+  @TableField("session_id")
+  private Long sessionId;
+
   @TableField("label")
   private String label;
 
@@ -23,6 +26,15 @@ public class MindMapNodeEntity {
 
   @TableField("parent_id")
   private Long parentId;
+
+  @TableField("source_paper_id")
+  private Long sourcePaperId;
+
+  @TableField("sort_no")
+  private Integer sortNo;
+
+  @TableField("summary_snippet")
+  private String summarySnippet;
 
   @TableField("weight")
   private BigDecimal weight;
@@ -44,6 +56,14 @@ public class MindMapNodeEntity {
 
   public void setUserId(Long userId) {
     this.userId = userId;
+  }
+
+  public Long getSessionId() {
+    return sessionId;
+  }
+
+  public void setSessionId(Long sessionId) {
+    this.sessionId = sessionId;
   }
 
   public String getLabel() {
@@ -68,6 +88,30 @@ public class MindMapNodeEntity {
 
   public void setParentId(Long parentId) {
     this.parentId = parentId;
+  }
+
+  public Long getSourcePaperId() {
+    return sourcePaperId;
+  }
+
+  public void setSourcePaperId(Long sourcePaperId) {
+    this.sourcePaperId = sourcePaperId;
+  }
+
+  public Integer getSortNo() {
+    return sortNo;
+  }
+
+  public void setSortNo(Integer sortNo) {
+    this.sortNo = sortNo;
+  }
+
+  public String getSummarySnippet() {
+    return summarySnippet;
+  }
+
+  public void setSummarySnippet(String summarySnippet) {
+    this.summarySnippet = summarySnippet;
   }
 
   public BigDecimal getWeight() {

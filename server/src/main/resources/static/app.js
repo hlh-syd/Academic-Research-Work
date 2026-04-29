@@ -18,6 +18,16 @@ const state = {
   webSource: "网页",
   savedMarkdown: 0,
   checkinDate: "",
+  sidebarCollapsed: localStorage.getItem("researchOsSidebarCollapsed") === "1",
+  theme: localStorage.getItem("researchOsTheme") || "light",
+  notifications: [],
+  notificationUnreadCount: 0,
+  notificationsOpen: false,
+  profileMenuOpen: false,
+  preferencesOpen: false,
+  securityOpen: false,
+  clockDriftMs: 0,
+  clockTimerId: null,
   history: {
     research: [
       { text: "肿瘤免疫微环境", time: "10:24" },
@@ -44,7 +54,24 @@ const state = {
   ],
   token: localStorage.getItem("researchOsToken") || "",
   currentUser: null,
+  preferences: { theme: "light", notificationsEnabled: true, timezone: "Asia/Shanghai" },
   researchPapers: [],
+  research: {
+    activeSessionId: null,
+    sessions: [],
+    cards: [],
+    filters: { dateRangeDays: null, keywordFilter: "" },
+    mindMapNodes: [],
+    detailCache: {},
+    drawer: {
+      open: false,
+      type: "",
+      title: "",
+      loading: false,
+      items: [],
+      total: 0
+    }
+  },
   currentWebSearchId: null,
   currentFocusSessionId: null,
   pomodoro: {
@@ -64,6 +91,54 @@ function absoluteApiUrl(path) {
   if (/^https?:\/\//i.test(path) || path.startsWith("data:")) return path;
   const apiUrl = new URL(API_BASE, window.location.href);
   return new URL(path, apiUrl.origin).toString();
+}
+
+function setTheme(theme, persistRemote = false) {
+  const next = theme === "dark" ? "dark" : "light";
+  state.theme = next;
+  localStorage.setItem("researchOsTheme", next);
+  document.documentElement.dataset.theme = next;
+  if (persistRemote && state.isLoggedIn) {
+    apiRequest("/me/preferences", {
+      method: "PUT",
+      body: JSON.stringify({ theme: next, notificationsEnabled: state.preferences.notificationsEnabled })
+    }).then((data) => {
+      state.preferences = data;
+    }).catch((error) => toast(error.message));
+  }
+}
+
+function applySidebarPreference() {
+  localStorage.setItem("researchOsSidebarCollapsed", state.sidebarCollapsed ? "1" : "0");
+}
+
+function beijingNow() {
+  return new Date(Date.now() + (state.clockDriftMs || 0));
+}
+
+function formatBeijingTime(value, options = { hour: "2-digit", minute: "2-digit" }) {
+  const date = value ? new Date(value) : beijingNow();
+  const safe = Number.isNaN(date.getTime()) ? beijingNow() : date;
+  return safe.toLocaleString("zh-CN", { ...options, timeZone: "Asia/Shanghai" });
+}
+
+function syncClockDisplay() {
+  const clock = document.getElementById("clock");
+  if (clock) clock.textContent = formatBeijingTime(null, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  const status = document.getElementById("status-last-update");
+  if (status) status.textContent = formatBeijingTime();
+}
+
+async function syncServerClock() {
+  try {
+    const data = await apiRequest("/system/time");
+    if (data?.epochMillis) {
+      state.clockDriftMs = Number(data.epochMillis) - Date.now();
+    }
+  } catch (_) {
+    state.clockDriftMs = 0;
+  }
+  syncClockDisplay();
 }
 
 function escapeHtml(value) {
@@ -178,22 +253,33 @@ function normalizeTask(task) {
 
 function normalizeTime(value) {
   if (!value) return shortTime();
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? shortTime() : date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+  return formatBeijingTime(value);
 }
 
 async function loadInitialData() {
-  const [me, folders, files, tasks, webHistory, researchData, checkins] = await Promise.allSettled([
+  const [me, preferences, notifications, folders, files, tasks, webHistory, researchData, checkins] = await Promise.allSettled([
     apiRequest("/me"),
+    apiRequest("/me/preferences"),
+    apiRequest("/notifications"),
     apiRequest("/knowledge/folders"),
     apiRequest("/knowledge/files"),
     apiRequest("/planner/tasks"),
     apiRequest("/web-search/history"),
-    apiRequest("/research/searches"),
+    apiRequest("/research/dashboard"),
     apiRequest("/planner/checkins")
   ]);
 
   if (me.status === "fulfilled") state.currentUser = me.value.profile;
+  if (preferences.status === "fulfilled") {
+    state.preferences = preferences.value;
+    setTheme(preferences.value.theme || state.theme);
+  } else {
+    setTheme(state.theme);
+  }
+  if (notifications.status === "fulfilled") {
+    state.notifications = notifications.value.items || [];
+    state.notificationUnreadCount = notifications.value.unreadCount || 0;
+  }
   if (folders.status === "fulfilled") state.knowledgeFolders = folders.value.map(normalizeFolder);
   if (files.status === "fulfilled") state.knowledgeFiles = files.value.map(normalizeFile);
   if (tasks.status === "fulfilled") state.tasks = tasks.value.map(normalizeTask);
@@ -202,12 +288,12 @@ async function loadInitialData() {
     state.savedMarkdown = webHistory.value.filter((item) => item.saved === true || item.saved === 1).length;
   }
   if (researchData.status === "fulfilled") {
-    state.history.research = (researchData.value.searches || []).map((item) => ({ text: item.queryText, time: normalizeTime(item.createdAt) })).slice(0, 8);
-    state.researchPapers = researchData.value.papers || [];
+    applyResearchDashboard(researchData.value);
   }
   if (checkins.status === "fulfilled" && checkins.value.length) {
     state.checkinDate = checkins.value[0].checkinDate || "";
   }
+  await syncServerClock();
 }
 
 async function refreshKnowledge() {
@@ -221,9 +307,31 @@ async function refreshPlanner() {
   state.tasks = tasks.map(normalizeTask);
 }
 
+async function refreshResearchDashboard() {
+  const data = await apiRequest("/research/dashboard");
+  applyResearchDashboard(data);
+}
+
+function applyResearchDashboard(data) {
+  state.history.research = (data.searches || []).map((item) => ({ text: item.queryText, time: normalizeTime(item.createdAt) })).slice(0, 8);
+  state.researchPapers = data.papers || [];
+  state.research.activeSessionId = data.activeSession?.id || null;
+  state.research.sessions = data.sessions || [];
+  state.research.cards = data.cards || [];
+  state.research.mindMapNodes = data.mindMapNodes || [];
+  state.research.filters = {
+    dateRangeDays: data.activeSession?.dateRangeDays || null,
+    keywordFilter: data.activeSession?.keywordFilter || ""
+  };
+}
+
 async function init() {
   window.addEventListener("hashchange", syncRouteFromHash);
   window.addEventListener("keydown", handleKeys);
+  setTheme(state.theme);
+  if (!state.clockTimerId) {
+    state.clockTimerId = setInterval(syncClockDisplay, 1000);
+  }
   if (state.token) {
     state.isLoggedIn = true;
     try {
@@ -1433,7 +1541,7 @@ function toast(message) {
 }
 
 function shortTime() {
-  return new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+  return formatBeijingTime();
 }
 
 function figmaMark() {
@@ -1447,5 +1555,730 @@ function figmaMark() {
     </svg>
   `;
 }
+
+async function refreshNotifications() {
+  const data = await apiRequest("/notifications");
+  state.notifications = data.items || [];
+  state.notificationUnreadCount = data.unreadCount || 0;
+}
+
+async function openResearchDrawer(type, title) {
+  const card = (state.research.cards || []).find((item) => item.key === type);
+  state.research.drawer = {
+    open: true,
+    type,
+    title: title || card?.label || "Details",
+    loading: true,
+    items: card?.preview || state.research.detailCache[type]?.items || [],
+    total: card?.count || state.research.detailCache[type]?.total || 0
+  };
+  renderShell();
+  try {
+    const data = await apiRequest(`/research/details?type=${encodeURIComponent(type)}&limit=25&offset=0`);
+    state.research.detailCache[type] = data;
+    state.research.drawer = {
+      ...state.research.drawer,
+      loading: false,
+      items: data.items || [],
+      total: data.total || 0
+    };
+  } catch (error) {
+    state.research.drawer = { ...state.research.drawer, loading: false };
+    toast(error.message);
+  }
+  renderShell();
+}
+
+function closeResearchDrawer() {
+  state.research.drawer = { ...state.research.drawer, open: false, loading: false };
+  renderShell();
+}
+
+function renderNotificationMenu() {
+  if (!state.notificationsOpen) return "";
+  const items = state.notifications.length
+    ? state.notifications.map((item) => `
+        <button class="menu-list-item ${item.read ? "read" : ""}" data-action="notification-open" data-id="${item.id}" data-route="${item.route || ""}">
+          <div class="menu-item-head">
+            <strong>${escapeHtml(item.title || "Notification")}</strong>
+            <small>${normalizeTime(item.createdAt)}</small>
+          </div>
+          <p>${escapeHtml(item.content || "")}</p>
+          ${item.read ? "" : `<span class="menu-item-tag">Unread</span>`}
+        </button>
+      `).join("")
+    : '<div class="empty compact-empty">No notifications</div>';
+  return `
+    <section class="floating-panel notification-panel">
+      <div class="floating-panel-head">
+        <strong>Notifications</strong>
+        <button class="button mini-button" data-action="notifications-read-all">Mark all read</button>
+      </div>
+      <div class="menu-list">${items}</div>
+    </section>
+  `;
+}
+
+function renderProfileMenu() {
+  if (!state.profileMenuOpen) return "";
+  return `
+    <section class="floating-panel profile-panel">
+      <button class="menu-action" data-action="profile-settings">${icon("user")}<span>Profile Settings</span></button>
+      <button class="menu-action" data-action="profile-security">${icon("grid")}<span>Security</span></button>
+      <button class="menu-action" data-action="profile-preferences">${icon("sun")}<span>Preferences</span></button>
+      <button class="menu-action danger" data-action="profile-signout">${icon("close")}<span>Sign Out</span></button>
+    </section>
+  `;
+}
+
+function renderPreferencesModal() {
+  if (!state.preferencesOpen) return "";
+  return `
+    <div class="overlay" data-action="close-preferences">
+      <section class="overlay-card" onclick="event.stopPropagation()">
+        <div class="overlay-head">
+          <h3>Preferences</h3>
+          <button class="button button-icon" data-action="close-preferences">${icon("close")}</button>
+        </div>
+        <div class="overlay-body form-grid single-column">
+          <label>Theme
+            <select class="select" id="pref-theme">
+              <option value="light" ${state.preferences.theme === "light" ? "selected" : ""}>Light</option>
+              <option value="dark" ${state.preferences.theme === "dark" ? "selected" : ""}>Dark</option>
+            </select>
+          </label>
+          <label>Notifications
+            <select class="select" id="pref-notifications">
+              <option value="true" ${state.preferences.notificationsEnabled ? "selected" : ""}>Enabled</option>
+              <option value="false" ${state.preferences.notificationsEnabled ? "" : "selected"}>Muted</option>
+            </select>
+          </label>
+          <label>Timezone
+            <input class="input" value="${escapeHtml(state.preferences.timezone || "Asia/Shanghai")}" readonly />
+          </label>
+          <div class="toolbar">
+            <button class="button button-primary" data-action="save-preferences">${icon("save")}Save</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  `;
+}
+
+function renderSecurityModal() {
+  if (!state.securityOpen) return "";
+  return `
+    <div class="overlay" data-action="close-security">
+      <section class="overlay-card" onclick="event.stopPropagation()">
+        <div class="overlay-head">
+          <h3>Security</h3>
+          <button class="button button-icon" data-action="close-security">${icon("close")}</button>
+        </div>
+        <div class="overlay-body form-grid single-column">
+          <label>Current Password<input class="input" id="security-current" type="password" autocomplete="current-password" /></label>
+          <label>New Password<input class="input" id="security-next" type="password" autocomplete="new-password" /></label>
+          <div class="toolbar">
+            <button class="button button-primary" data-action="save-security">${icon("save")}Update Password</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  `;
+}
+
+function renderResearchDrawer() {
+  if (!state.research.drawer.open) return "";
+  const items = state.research.drawer.items.length
+    ? state.research.drawer.items.map((item) => `
+        <div class="drawer-item">
+          <strong>${escapeHtml(item.title || "")}</strong>
+          <small>${escapeHtml(item.subtitle || "")}${item.createdAt ? ` | ${normalizeTime(item.createdAt)}` : ""}</small>
+          <p>${escapeHtml(item.meta || "")}</p>
+        </div>
+      `).join("")
+    : '<div class="empty compact-empty">No data</div>';
+  return `
+    <aside class="detail-drawer open">
+      <div class="drawer-head">
+        <div>
+          <h3>${escapeHtml(state.research.drawer.title || "Details")}</h3>
+          <p>${state.research.drawer.total || 0} items</p>
+        </div>
+        <button class="button button-icon" data-action="drawer-close">${icon("close")}</button>
+      </div>
+      <div class="drawer-body">
+        ${state.research.drawer.loading ? '<div class="drawer-loading">Loading...</div>' : ""}
+        ${items}
+      </div>
+    </aside>
+  `;
+}
+
+function renderShell() {
+  const currentUser = state.currentUser || {};
+  const avatarUrl = absoluteApiUrl(currentUser.avatarUrl || "");
+  const avatarInitial = escapeHtml((currentUser.displayName || currentUser.username || "R").trim().slice(0, 1).toUpperCase() || "R");
+  const historyBadge = state.research.cards.find((card) => card.key === "history")?.count;
+  const nav = routes
+    .map((route) => `
+      <button class="nav-item ${state.route === route.id ? "active" : ""}" data-route="${route.id}">
+        ${icon(route.icon)}
+        <span class="nav-label">${route.label}</span>
+        ${route.badge ? `<span class="badge ${route.id === "research" ? "red" : route.id === "planner" ? "green" : ""}">${route.id === "research" && historyBadge ? historyBadge : route.badge}</span>` : "<span></span>"}
+      </button>
+    `)
+    .join("");
+
+  app.innerHTML = `
+    <div class="app-shell ${state.sidebarCollapsed ? "sidebar-collapsed" : ""}">
+      <section class="workspace-top">
+        <div class="product-lockup">
+          <button class="hamburger" data-action="nav">${icon("menu")}</button>
+          <div class="product-icon">${icon("book")}</div>
+          <div>
+            <div class="product-name">Research OS</div>
+            <div class="product-subtitle">Academic Research Platform</div>
+          </div>
+        </div>
+        <label class="global-search">
+          ${icon("search")}
+          <input id="global-query" placeholder="Search papers, files, tools, plans..." />
+          <kbd>Ctrl K</kbd>
+        </label>
+        <div class="status-cluster">
+          <span class="clock" id="clock">${formatBeijingTime(null, { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</span>
+          <div class="toggle-group">
+            <button class="button button-icon ${state.theme === "light" ? "active-toggle" : ""}" data-action="theme-light" title="Light">${icon("sun")}</button>
+            <button class="button button-icon ${state.theme === "dark" ? "active-toggle" : ""}" data-action="theme-dark" title="Dark">${icon("moon")}</button>
+          </div>
+          <div class="menu-anchor">
+            <button class="button button-icon notification-button" data-action="notify" title="Notifications">
+              ${icon("spark")}
+              ${state.notificationUnreadCount ? `<span class="floating-badge">${state.notificationUnreadCount}</span>` : ""}
+            </button>
+            ${renderNotificationMenu()}
+          </div>
+          <div class="menu-anchor">
+            <button class="user-block user-block-button" data-action="profile-menu">
+              <span class="avatar ${avatarUrl ? "has-image" : ""}" ${avatarUrl ? `style="background-image:url('${avatarUrl.replace(/'/g, "%27")}')"` : ""}>${avatarUrl ? "" : avatarInitial}</span>
+              <div>
+                <div class="user-name">${escapeHtml(currentUser.displayName || "Research Admin")}</div>
+                <div class="user-role">${escapeHtml(currentUser.role || "Administrator")}</div>
+              </div>
+            </button>
+            ${renderProfileMenu()}
+          </div>
+        </div>
+      </section>
+      ${renderPreferencesModal()}
+      ${renderSecurityModal()}
+      <div class="workbench">
+        <aside class="sidebar">
+          <div class="nav-head">
+            <div class="nav-title-row">
+              <h2>Navigation</h2>
+              <button class="button button-icon" data-action="nav-collapse" title="Collapse">${icon("chevron")}</button>
+            </div>
+            <p>Manage your research operations</p>
+          </div>
+          <nav class="nav-list" aria-label="Main Navigation">${nav}</nav>
+          <section class="side-section">
+            <h3>Quick Actions</h3>
+            <div class="quick-list">
+              <button class="quick-action" data-route="research" data-toast="Opened research">${icon("search")}<span>Paper Search</span></button>
+              <button class="quick-action" data-route="knowledge" data-toast="Opened knowledge">${icon("database")}<span>Knowledge Summary</span></button>
+              <button class="quick-action" data-route="ai-tools" data-toast="Opened AI tools">${icon("spark")}<span>Prompt Studio</span></button>
+              <button class="quick-action" data-route="planner" data-toast="Opened planner">${icon("check")}<span>Research Check-in</span></button>
+            </div>
+          </section>
+          <section class="status-card">
+            <strong><i class="dot"></i>System Status</strong>
+            <p>All systems operational<br />Last update: <span id="status-last-update">${formatBeijingTime()}</span></p>
+          </section>
+        </aside>
+        <main class="main-view" id="main-view">${buildPage(state.route)}</main>
+      </div>
+      ${renderResearchDrawer()}
+    </div>
+  `;
+
+  wireShell();
+  wirePageHandlers();
+  syncClockDisplay();
+}
+
+function researchPage() {
+  const activeSession = state.research.sessions.find((item) => item.id === state.research.activeSessionId) || state.research.sessions[0] || null;
+  const cards = state.research.cards.length ? state.research.cards : [
+    { key: "papers", label: "Paper Results", count: state.researchPapers.length, preview: [] },
+    { key: "mindmap", label: "Mind Map Nodes", count: state.research.mindMapNodes.length, preview: [] },
+    { key: "summaries", label: "Quick Summaries", count: 0, preview: [] },
+    { key: "knowledge", label: "Knowledge Items", count: 0, preview: [] },
+    { key: "history", label: "Search History", count: state.history.research.length, preview: [] }
+  ];
+  const papers = state.researchPapers.length ? state.researchPapers : [];
+  const cardIcons = { papers: "search", mindmap: "grid", summaries: "spark", knowledge: "database", history: "clock" };
+  const cardColors = { papers: "var(--blue)", mindmap: "var(--green)", summaries: "var(--teal)", knowledge: "var(--violet)", history: "var(--red)" };
+
+  return `
+    <header class="page-header">
+      <div>
+        <h1>Research</h1>
+        <p>${escapeHtml(activeSession?.title || "Research session")} | Beijing time synced | Session-based search and summary</p>
+      </div>
+      <div class="header-tools">
+        <select class="select session-select" id="research-session-select">
+          ${(state.research.sessions || []).map((session) => `<option value="${session.id}" ${session.id === state.research.activeSessionId ? "selected" : ""}>${escapeHtml(session.title)}</option>`).join("")}
+        </select>
+        <button class="button" data-action="research-last7">${icon("calendar")}${state.research.filters.dateRangeDays === 7 ? "Last 7 Days On" : "Last 7 Days"}</button>
+        <button class="button" data-action="research-filter">${icon("filter")}${state.research.filters.keywordFilter ? `Filter: ${escapeHtml(state.research.filters.keywordFilter)}` : "Filters"}</button>
+        <button class="button" data-action="research-refresh">${icon("refresh")}Refresh</button>
+        <button class="button button-primary" data-action="research-new-session">${icon("plus")}New Search</button>
+      </div>
+    </header>
+    <section class="metric-strip interactive-metrics">
+      ${cards.map((card) => `
+        <button class="metric-card metric-button" data-research-card="${card.key}" data-title="${escapeHtml(card.label)}">
+          <div class="metric-top">
+            <span class="metric-icon" style="--c:${cardColors[card.key] || "var(--blue)"}">${icon(cardIcons[card.key] || "grid")}</span>
+            <span class="metric-delta">${card.count || 0}</span>
+          </div>
+          <div class="metric-value">${card.count || 0}</div>
+          <div class="metric-label">${escapeHtml(card.label)}</div>
+          <div class="metric-note">Click for details</div>
+          <div class="progress"><span style="--w:${Math.max(18, Math.min(100, (card.count || 0) * 8))}%"></span></div>
+        </button>
+      `).join("")}
+    </section>
+    <section class="dashboard-grid">
+      <article class="panel">
+        <div class="panel-header">
+          <div class="panel-title">${icon("book")}Paper Search And Session Map</div>
+          <div class="toolbar">
+            <span class="segment active">${escapeHtml(activeSession?.title || "Active Session")}</span>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="search-row">
+            <input class="input" id="research-query" placeholder="Enter keywords, for example single-cell immunity" />
+            <button class="button button-primary" id="research-search-btn">${icon("search")}Search</button>
+            <button class="button" id="research-summary-btn">${icon("spark")}Quick Summary</button>
+          </div>
+          <div class="split-work">
+            <div>
+              <div class="table-wrap">
+                <table class="table">
+                  <thead><tr><th>Title</th><th>Source</th><th>Status</th><th>Actions</th></tr></thead>
+                  <tbody>
+                    ${(papers.length ? papers : [{ id: 0, title: "No papers yet", source: "Run a search", status: "Idle" }]).map((paper) => `
+                      <tr>
+                        <td>${escapeHtml(paper.title)}</td>
+                        <td>${escapeHtml(paper.source || paper.journal || "Academic")}</td>
+                        <td>${escapeHtml(paper.status || "PENDING")}</td>
+                        <td class="table-actions">
+                          ${paper.id ? `<button class="button mini-button" data-act="summarize" data-id="${paper.id}">${icon("spark")}Summarize</button>` : ""}
+                          ${paper.id ? `<button class="button mini-button" data-act="add-kb" data-id="${paper.id}">${icon("database")}Add To KB</button>` : ""}
+                        </td>
+                      </tr>
+                    `).join("")}
+                  </tbody>
+                </table>
+              </div>
+              <div class="mind-map dynamic-mind-map" style="margin-top:18px">${renderMindMapNodes()}</div>
+            </div>
+            <aside class="side-panel">
+              <div class="side-block">
+                <h3>Search History</h3>
+                <div class="list" id="research-history">${renderResearchHistory()}</div>
+              </div>
+              <div class="side-block">
+                <h3>Current Filters</h3>
+                <div class="list">
+                  <div class="list-row"><strong>Date Range</strong><small>${state.research.filters.dateRangeDays ? `${state.research.filters.dateRangeDays} days` : "All time"}</small></div>
+                  <div class="list-row"><strong>Keyword</strong><small>${escapeHtml(state.research.filters.keywordFilter || "None")}</small></div>
+                </div>
+              </div>
+            </aside>
+          </div>
+        </div>
+      </article>
+      ${contextPanel("Research Queue", [
+        ["Active Session", activeSession?.title || "None"],
+        ["Recent Searches", String(state.history.research.length)],
+        ["Mind Map Nodes", String(state.research.mindMapNodes.length)]
+      ])}
+    </section>
+  `;
+}
+
+function renderMindMapNodes() {
+  const nodes = state.research.mindMapNodes || [];
+  if (!nodes.length) {
+    return '<div class="map-legend"><h4>Mind map</h4><p class="muted">Search papers to generate the current session map.</p></div>';
+  }
+  const root = nodes[0];
+  const children = nodes.slice(1, 6);
+  const positions = [
+    { pin: "left:18%;top:20%", node: "left:8%;top:40%" },
+    { pin: "left:44%;top:12%", node: "left:34%;top:32%" },
+    { pin: "left:72%;top:24%", node: "left:62%;top:44%" },
+    { pin: "left:24%;top:60%", node: "left:14%;top:78%" },
+    { pin: "left:62%;top:62%", node: "left:52%;top:80%" }
+  ];
+  return `
+    <span class="map-pin" style="left:44%;top:42%">${icon("book")}</span>
+    <span class="map-node" style="left:36%;top:58%">${escapeHtml(root.label || "Session")}</span>
+    ${children.map((node, index) => `
+      <span class="map-pin" style="${positions[index]?.pin || "left:20%;top:20%"}">${icon(index % 2 === 0 ? "database" : "spark")}</span>
+      <span class="map-node" style="${positions[index]?.node || "left:10%;top:40%"}">${escapeHtml(node.label)}</span>
+    `).join("")}
+    <div class="map-legend">
+      <h4>Mind map</h4>
+      <p class="muted">Current session nodes are persisted by session id and updated after each search.</p>
+    </div>
+  `;
+}
+
+function renderResearchHistory() {
+  const history = Array.isArray(state.history?.research) ? state.history.research : [];
+  if (!history.length) return '<div class="empty">No research history</div>';
+  return history
+    .map((item) => `<div class="list-row"><strong>${escapeHtml(item.text)}</strong><small>${item.time || ""}</small></div>`)
+    .join("");
+}
+
+function wireShell() {
+  document.querySelectorAll("[data-route]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const target = button.dataset.route;
+      if (button.dataset.toast) toast(button.dataset.toast);
+      state.profileMenuOpen = false;
+      state.notificationsOpen = false;
+      setRoute(target);
+    });
+  });
+
+  const globalQuery = document.getElementById("global-query");
+  globalQuery?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      const query = globalQuery.value.trim();
+      if (!query) return toast("Please enter a search query");
+      toast(`Searched: ${query}`);
+    }
+  });
+
+  document.querySelector("[data-action='nav']")?.addEventListener("click", () => {
+    state.sidebarCollapsed = !state.sidebarCollapsed;
+    applySidebarPreference();
+    renderShell();
+  });
+  document.querySelector("[data-action='nav-collapse']")?.addEventListener("click", () => {
+    state.sidebarCollapsed = !state.sidebarCollapsed;
+    applySidebarPreference();
+    renderShell();
+  });
+  document.querySelector("[data-action='theme-light']")?.addEventListener("click", () => {
+    setTheme("light", true);
+    state.preferences.theme = "light";
+    renderShell();
+  });
+  document.querySelector("[data-action='theme-dark']")?.addEventListener("click", () => {
+    setTheme("dark", true);
+    state.preferences.theme = "dark";
+    renderShell();
+  });
+  document.querySelector("[data-action='notify']")?.addEventListener("click", async () => {
+    state.notificationsOpen = !state.notificationsOpen;
+    state.profileMenuOpen = false;
+    if (state.notificationsOpen) {
+      try {
+        await refreshNotifications();
+      } catch (error) {
+        toast(error.message);
+      }
+    }
+    renderShell();
+  });
+  document.querySelector("[data-action='profile-menu']")?.addEventListener("click", () => {
+    state.profileMenuOpen = !state.profileMenuOpen;
+    state.notificationsOpen = false;
+    renderShell();
+  });
+  document.querySelector("[data-action='profile-settings']")?.addEventListener("click", () => {
+    state.profileMenuOpen = false;
+    setRoute("profile");
+  });
+  document.querySelector("[data-action='profile-security']")?.addEventListener("click", () => {
+    state.profileMenuOpen = false;
+    state.securityOpen = true;
+    renderShell();
+  });
+  document.querySelector("[data-action='profile-preferences']")?.addEventListener("click", () => {
+    state.profileMenuOpen = false;
+    state.preferencesOpen = true;
+    renderShell();
+  });
+  document.querySelector("[data-action='profile-signout']")?.addEventListener("click", logout);
+  document.querySelectorAll("[data-action='close-preferences']").forEach((button) => button.addEventListener("click", () => {
+    state.preferencesOpen = false;
+    renderShell();
+  }));
+  document.querySelectorAll("[data-action='close-security']").forEach((button) => button.addEventListener("click", () => {
+    state.securityOpen = false;
+    renderShell();
+  }));
+  document.querySelector("[data-action='save-preferences']")?.addEventListener("click", async () => {
+    try {
+      const theme = document.getElementById("pref-theme")?.value || "light";
+      const notificationsEnabled = document.getElementById("pref-notifications")?.value !== "false";
+      const data = await apiRequest("/me/preferences", {
+        method: "PUT",
+        body: JSON.stringify({ theme, notificationsEnabled })
+      });
+      state.preferences = data;
+      setTheme(data.theme || theme);
+      state.preferencesOpen = false;
+      toast("Preferences saved");
+      renderShell();
+    } catch (error) {
+      toast(error.message);
+    }
+  });
+  document.querySelector("[data-action='save-security']")?.addEventListener("click", async () => {
+    try {
+      const currentPassword = document.getElementById("security-current")?.value.trim();
+      const newPassword = document.getElementById("security-next")?.value.trim();
+      if (!currentPassword || !newPassword) return toast("Please enter both passwords");
+      await apiRequest("/me/password", {
+        method: "POST",
+        body: JSON.stringify({ currentPassword, newPassword })
+      });
+      state.securityOpen = false;
+      toast("Password updated");
+      renderShell();
+    } catch (error) {
+      toast(error.message);
+    }
+  });
+  document.querySelector("[data-action='notifications-read-all']")?.addEventListener("click", async () => {
+    try {
+      await apiRequest("/notifications/read-all", { method: "POST" });
+      await refreshNotifications();
+      renderShell();
+    } catch (error) {
+      toast(error.message);
+    }
+  });
+  document.querySelectorAll("[data-action='notification-open']").forEach((button) => button.addEventListener("click", async () => {
+    try {
+      await apiRequest(`/notifications/${button.dataset.id}/read`, { method: "POST" });
+      await refreshNotifications();
+      state.notificationsOpen = false;
+      if (button.dataset.route) setRoute(button.dataset.route);
+      else renderShell();
+    } catch (error) {
+      toast(error.message);
+    }
+  }));
+  document.querySelector("[data-action='drawer-close']")?.addEventListener("click", closeResearchDrawer);
+}
+
+function wireResearch() {
+  const runSearch = async () => {
+    const input = document.getElementById("research-query");
+    const query = input?.value.trim();
+    if (!query) return toast("请输入关键词");
+    try {
+      await apiRequest("/research/search", {
+        method: "POST",
+        body: JSON.stringify({ queryText: query, sessionId: state.research.activeSessionId })
+      });
+      await refreshResearchDashboard();
+      toast("论文搜索完成");
+      renderShell();
+    } catch (error) {
+      toast(error.message);
+    }
+  };
+
+  document.getElementById("research-search-btn")?.addEventListener("click", runSearch);
+  document.getElementById("research-summary-btn")?.addEventListener("click", () => toast("请选择表格中的论文进行总结"));
+  document.getElementById("research-session-select")?.addEventListener("change", async (event) => {
+    try {
+      await apiRequest(`/research/sessions/${event.target.value}/activate`, { method: "POST" });
+      await refreshResearchDashboard();
+      renderShell();
+    } catch (error) {
+      toast(error.message);
+    }
+  });
+  document.querySelector("[data-action='research-refresh']")?.addEventListener("click", async () => {
+    try {
+      await refreshResearchDashboard();
+      renderShell();
+      toast("Research dashboard refreshed");
+    } catch (error) {
+      toast(error.message);
+    }
+  });
+  document.querySelector("[data-action='research-last7']")?.addEventListener("click", async () => {
+    try {
+      const nextValue = state.research.filters.dateRangeDays === 7 ? null : 7;
+      await apiRequest(`/research/sessions/${state.research.activeSessionId}`, {
+        method: "PUT",
+        body: JSON.stringify({ dateRangeDays: nextValue, keywordFilter: state.research.filters.keywordFilter, activate: true })
+      });
+      await refreshResearchDashboard();
+      renderShell();
+    } catch (error) {
+      toast(error.message);
+    }
+  });
+  document.querySelector("[data-action='research-filter']")?.addEventListener("click", async () => {
+    const nextKeyword = window.prompt("输入过滤关键词，留空则清除过滤器", state.research.filters.keywordFilter || "");
+    if (nextKeyword === null) return;
+    try {
+      await apiRequest(`/research/sessions/${state.research.activeSessionId}`, {
+        method: "PUT",
+        body: JSON.stringify({ keywordFilter: nextKeyword.trim(), dateRangeDays: state.research.filters.dateRangeDays, activate: true })
+      });
+      await refreshResearchDashboard();
+      renderShell();
+    } catch (error) {
+      toast(error.message);
+    }
+  });
+  document.querySelector("[data-action='research-new-session']")?.addEventListener("click", async () => {
+    try {
+      const query = document.getElementById("research-query")?.value.trim() || "";
+      const session = await apiRequest("/research/sessions", {
+        method: "POST",
+        body: JSON.stringify({ title: query || "New Research Session", activate: true })
+      });
+      state.research.activeSessionId = session.id;
+      if (query) {
+        await apiRequest("/research/search", {
+          method: "POST",
+          body: JSON.stringify({ queryText: query, sessionId: session.id })
+        });
+      }
+      await refreshResearchDashboard();
+      toast("New research session created");
+      renderShell();
+    } catch (error) {
+      toast(error.message);
+    }
+  });
+  document.querySelectorAll("[data-act='summarize']").forEach((button) => button.addEventListener("click", async () => {
+    try {
+      const data = await apiRequest(`/research/papers/${button.dataset.id}/summarize`, { method: "POST" });
+      await refreshResearchDashboard();
+      toast("Summary generated");
+      state.research.detailCache.summaries = null;
+      await openResearchDrawer("summaries", "快速总结");
+      console.info("Paper summary", data.summaryMd);
+    } catch (error) {
+      toast(error.message);
+    }
+  }));
+  document.querySelectorAll("[data-act='add-kb']").forEach((button) => button.addEventListener("click", async () => {
+    try {
+      await apiRequest(`/research/papers/${button.dataset.id}/add-to-knowledge`, { method: "POST" });
+      await refreshKnowledge();
+      await refreshResearchDashboard();
+      toast("Added to knowledge base");
+      renderShell();
+    } catch (error) {
+      toast(error.message);
+    }
+  }));
+  document.querySelectorAll("[data-research-card]").forEach((button) => button.addEventListener("click", () => {
+    openResearchDrawer(button.dataset.researchCard, button.dataset.title);
+  }));
+}
+
+function wireProfile() {
+  const save = async () => {
+    const name = document.getElementById("profile-name")?.value.trim();
+    if (!name) return toast("Display name is required");
+    const bio = document.getElementById("profile-bio")?.value.trim() || "";
+    try {
+      const data = await apiRequest("/me/profile", {
+        method: "PUT",
+        body: JSON.stringify({ displayName: name, bio })
+      });
+      state.currentUser = data.profile;
+      toast("Profile saved");
+      renderShell();
+    } catch (error) {
+      toast(error.message);
+    }
+  };
+
+  const uploadAvatar = async (file) => {
+    if (!file) return;
+    if (file.size > 1024 * 1024) return toast("Avatar must be <= 1MB");
+    if (!/^image\/(jpeg|png|webp|gif)$/.test(file.type)) return toast("Avatar supports JPG, PNG, WEBP, GIF only");
+    const form = new FormData();
+    form.append("file", file);
+    try {
+      const data = await apiRequest("/me/avatar", { method: "POST", body: form });
+      state.currentUser = { ...(state.currentUser || {}), avatarUrl: data.avatarUrl };
+      const input = document.getElementById("profile-avatar-name");
+      if (input) input.value = file.name;
+      toast("Avatar uploaded");
+      renderShell();
+    } catch (error) {
+      toast(error.message);
+    }
+  };
+
+  document.getElementById("save-profile")?.addEventListener("click", save);
+  document.getElementById("save-profile-inline")?.addEventListener("click", save);
+  const fileInput = document.getElementById("profile-avatar-file");
+  document.getElementById("upload-avatar")?.addEventListener("click", () => fileInput?.click());
+  fileInput?.addEventListener("change", () => uploadAvatar(fileInput.files?.[0]));
+  document.getElementById("connect-wechat")?.addEventListener("click", async () => {
+    try {
+      await apiRequest("/me/oauth/wechat", { method: "POST", body: JSON.stringify({}) });
+      await refreshNotifications();
+      toast("WeChat linked");
+      renderShell();
+    } catch (error) {
+      toast(error.message);
+    }
+  });
+  document.getElementById("connect-feishu")?.addEventListener("click", async () => {
+    try {
+      await apiRequest("/me/oauth/feishu", { method: "POST", body: JSON.stringify({}) });
+      await refreshNotifications();
+      toast("Feishu linked");
+      renderShell();
+    } catch (error) {
+      toast(error.message);
+    }
+  });
+  document.getElementById("logout-profile")?.addEventListener("click", logout);
+}
+
+routes.splice(0, routes.length,
+  { id: "research", label: "Research", icon: "book", badge: "5" },
+  { id: "knowledge", label: "Knowledge", icon: "database", badge: "25" },
+  { id: "web-search", label: "Web Search", icon: "search", badge: "MD" },
+  { id: "ai-tools", label: "AI Tools", icon: "spark", badge: "3" },
+  { id: "planner", label: "Planner", icon: "calendar", badge: "Today" },
+  { id: "relax", label: "Relax", icon: "coffee", badge: "" },
+  { id: "profile", label: "Profile", icon: "user", badge: "" }
+);
+
+Object.assign(pageCopy, {
+  research: ["Research", "Session-based paper search, mind map updates, quick summary, knowledge import, and history"],
+  knowledge: ["Knowledge", "Manage folders and files, then search, summarize, and ask over your knowledge base"],
+  "web-search": ["Web Search", "Run multi-source web search and save Markdown results"],
+  "ai-tools": ["AI Tools", "Prompt optimization and biomedical assistant workflows"],
+  planner: ["Planner", "Pomodoro timer, tasks, calendar, and check-ins"],
+  relax: ["Relax", "Lightweight utilities and daily recommendations"],
+  profile: ["Profile", "Edit profile, upload avatar, manage account bindings, and sign out"]
+});
 
 init();

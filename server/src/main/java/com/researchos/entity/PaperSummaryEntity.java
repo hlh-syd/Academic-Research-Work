@@ -17,6 +17,9 @@ public class PaperSummaryEntity {
   @TableField("user_id")
   private Long userId;
 
+  @TableField("session_id")
+  private Long sessionId;
+
   @TableField("summary_md")
   private String summaryMd;
 
@@ -48,6 +51,14 @@ public class PaperSummaryEntity {
 
   public void setUserId(Long userId) {
     this.userId = userId;
+  }
+
+  public Long getSessionId() {
+    return sessionId;
+  }
+
+  public void setSessionId(Long sessionId) {
+    this.sessionId = sessionId;
   }
 
   public String getSummaryMd() {

@@ -54,6 +54,47 @@ public final class ApiDtos {
 
   public record AvatarResponse(String avatarUrl, Long maxBytes) {}
 
+  public record UserPreferenceDTO(
+      Long userId,
+      String theme,
+      Boolean notificationsEnabled,
+      String timezone,
+      String updatedAt
+  ) {}
+
+  public record PreferenceUpdateRequest(
+      @Size(max = 16) String theme,
+      Boolean notificationsEnabled
+  ) {}
+
+  public record PasswordChangeRequest(
+      @NotBlank @Size(min = 6, max = 128) String currentPassword,
+      @NotBlank @Size(min = 6, max = 128) String newPassword
+  ) {}
+
+  public record PasswordChangeResponse(boolean changed) {}
+
+  public record NotificationDTO(
+      Long id,
+      String type,
+      String title,
+      String content,
+      Boolean read,
+      String readAt,
+      String route,
+      String payloadRef,
+      String payloadJson,
+      String createdAt
+  ) {}
+
+  public record NotificationListResponse(List<NotificationDTO> items, Integer unreadCount) {}
+
+  public record NotificationReadResponse(Long id, Boolean read, Integer unreadCount) {}
+
+  public record NotificationReadAllResponse(Integer updated, Integer unreadCount) {}
+
+  public record SystemTimeResponse(Long epochMillis, String isoTime, String timezone, String displayTime) {}
+
   public record HealthResponse(String status) {}
 
   public record DeleteResponse(boolean deleted) {}
@@ -98,7 +139,10 @@ public final class ApiDtos {
 
   public record KnowledgeSummaryResponse(String summaryMd) {}
 
-  public record ResearchSearchRequest(@NotBlank @Size(max = 500) String queryText) {}
+  public record ResearchSearchRequest(
+      @NotBlank @Size(max = 500) String queryText,
+      Long sessionId
+  ) {}
 
   public record PaperDTO(
       Long id,
@@ -116,9 +160,40 @@ public final class ApiDtos {
 
   public record ResearchSearchHistoryDTO(Long id, String queryText, String source, Integer resultCount, String createdAt) {}
 
-  public record ResearchSearchResponse(Long searchId, List<PaperDTO> papers) {}
+  public record ResearchSessionDTO(
+      Long id,
+      String title,
+      Integer dateRangeDays,
+      String keywordFilter,
+      Boolean active,
+      String lastSearchAt,
+      String createdAt,
+      String updatedAt
+  ) {}
 
-  public record ResearchDashboardResponse(List<ResearchSearchHistoryDTO> searches, List<PaperDTO> papers) {}
+  public record ResearchSearchResponse(Long searchId, Long sessionId, List<PaperDTO> papers) {}
+
+  public record ResearchPreviewDTO(Long id, String title, String subtitle, String meta, String createdAt) {}
+
+  public record ResearchCardDTO(String key, String label, Long count, List<ResearchPreviewDTO> preview) {}
+
+  public record ResearchDashboardResponse(
+      ResearchSessionDTO activeSession,
+      List<ResearchSessionDTO> sessions,
+      List<ResearchCardDTO> cards,
+      List<ResearchSearchHistoryDTO> searches,
+      List<PaperDTO> papers,
+      List<MindMapNodeDTO> mindMapNodes
+  ) {}
+
+  public record ResearchSessionCreateRequest(
+      @Size(max = 255) String title,
+      @Min(0) @Max(365) Integer dateRangeDays,
+      @Size(max = 255) String keywordFilter,
+      Boolean activate
+  ) {}
+
+  public record ResearchDetailsResponse(String type, Long total, List<ResearchPreviewDTO> items) {}
 
   public record SummaryResponse(Long paperId, String summaryMd) {}
 
@@ -126,7 +201,7 @@ public final class ApiDtos {
 
   public record MindMapNodeDTO(Long id, String label, String nodeType, Long parentId, BigDecimal weight, String createdAt) {}
 
-  public record MindMapResponse(List<MindMapNodeDTO> nodes) {}
+  public record MindMapResponse(Long sessionId, List<MindMapNodeDTO> nodes) {}
 
   public record WebSearchRequest(
       @NotBlank @Size(max = 32) String source,

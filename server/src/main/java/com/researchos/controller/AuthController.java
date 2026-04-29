@@ -55,6 +55,24 @@ public class AuthController {
     return ApiResponse.ok(authService.updateProfile(userId, body));
   }
 
+  @GetMapping("/me/preferences")
+  @Operation(summary = "Get current user preferences")
+  public ApiResponse<UserPreferenceDTO> preferences(@RequestAttribute Long userId) {
+    return ApiResponse.ok(authService.preferences(userId));
+  }
+
+  @PutMapping("/me/preferences")
+  @Operation(summary = "Update current user preferences")
+  public ApiResponse<UserPreferenceDTO> updatePreferences(@RequestAttribute Long userId, @Valid @RequestBody PreferenceUpdateRequest body) {
+    return ApiResponse.ok(authService.updatePreferences(userId, body));
+  }
+
+  @PostMapping("/me/password")
+  @Operation(summary = "Change current user password")
+  public ApiResponse<PasswordChangeResponse> changePassword(@RequestAttribute Long userId, @Valid @RequestBody PasswordChangeRequest body) {
+    return ApiResponse.ok(authService.changePassword(userId, body));
+  }
+
   @PostMapping("/me/avatar")
   @Operation(summary = "Upload current user avatar", description = "Stores the avatar on local disk, limits file size to 1MB, and persists avatar_url plus avatar_path in MySQL.")
   public ApiResponse<AvatarResponse> avatar(@RequestAttribute Long userId, @RequestPart("file") MultipartFile file) {

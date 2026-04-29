@@ -26,6 +26,31 @@ public final class DtoMapper {
     return new OAuthAccountDTO(row.getProvider(), row.getExternalUserId(), row.getDisplayName(), string(row.getLinkedAt()));
   }
 
+  public static UserPreferenceDTO preference(UserPreferenceEntity row) {
+    return new UserPreferenceDTO(
+        row.getUserId(),
+        row.getTheme(),
+        bool(row.getNotificationsEnabled()),
+        row.getTimezone(),
+        string(row.getUpdatedAt())
+    );
+  }
+
+  public static NotificationDTO notification(UserNotificationEntity row) {
+    return new NotificationDTO(
+        row.getId(),
+        row.getType(),
+        row.getTitle(),
+        row.getContent(),
+        row.getReadAt() != null,
+        string(row.getReadAt()),
+        row.getRoute(),
+        row.getPayloadRef(),
+        row.getPayloadJson(),
+        string(row.getCreatedAt())
+    );
+  }
+
   public static FolderDTO folder(KnowledgeFolderEntity row, Integer fileCount) {
     return new FolderDTO(row.getId(), row.getName(), fileCount, string(row.getCreatedAt()), string(row.getUpdatedAt()));
   }
@@ -64,6 +89,19 @@ public final class DtoMapper {
 
   public static ResearchSearchHistoryDTO researchSearch(ResearchSearchEntity row) {
     return new ResearchSearchHistoryDTO(row.getId(), row.getQueryText(), row.getSource(), row.getResultCount(), string(row.getCreatedAt()));
+  }
+
+  public static ResearchSessionDTO researchSession(ResearchSessionEntity row) {
+    return new ResearchSessionDTO(
+        row.getId(),
+        row.getTitle(),
+        row.getDateRangeDays(),
+        row.getKeywordFilter(),
+        bool(row.getIsActive()),
+        string(row.getLastSearchAt()),
+        string(row.getCreatedAt()),
+        string(row.getUpdatedAt())
+    );
   }
 
   public static MindMapNodeDTO mindMapNode(MindMapNodeEntity row) {
@@ -108,6 +146,31 @@ public final class DtoMapper {
     return new OAuthAccountDTO(string(row.get("provider")), string(row.get("externalUserId")), string(row.get("displayName")), string(row.get("linkedAt")));
   }
 
+  public static UserPreferenceDTO preference(Map<String, Object> row) {
+    return new UserPreferenceDTO(
+        longValue(row.get("userId")),
+        string(row.get("theme")),
+        bool(row.get("notificationsEnabled")),
+        string(row.get("timezone")),
+        string(row.get("updatedAt"))
+    );
+  }
+
+  public static NotificationDTO notification(Map<String, Object> row) {
+    return new NotificationDTO(
+        longValue(row.get("id")),
+        string(row.get("type")),
+        string(row.get("title")),
+        string(row.get("content")),
+        bool(row.get("read")),
+        string(row.get("readAt")),
+        string(row.get("route")),
+        string(row.get("payloadRef")),
+        string(row.get("payloadJson")),
+        string(row.get("createdAt"))
+    );
+  }
+
   public static FolderDTO folder(Map<String, Object> row) {
     return new FolderDTO(longValue(row.get("id")), string(row.get("name")), intValue(row.get("fileCount")), string(row.get("createdAt")), string(row.get("updatedAt")));
   }
@@ -150,6 +213,19 @@ public final class DtoMapper {
 
   public static ResearchSearchHistoryDTO researchSearch(Map<String, Object> row) {
     return new ResearchSearchHistoryDTO(longValue(row.get("id")), string(row.get("queryText")), string(row.get("source")), intValue(row.get("resultCount")), string(row.get("createdAt")));
+  }
+
+  public static ResearchSessionDTO researchSession(Map<String, Object> row) {
+    return new ResearchSessionDTO(
+        longValue(row.get("id")),
+        string(row.get("title")),
+        intValue(row.get("dateRangeDays")),
+        string(row.get("keywordFilter")),
+        bool(row.get("active")),
+        string(row.get("lastSearchAt")),
+        string(row.get("createdAt")),
+        string(row.get("updatedAt"))
+    );
   }
 
   public static MindMapNodeDTO mindMapNode(Map<String, Object> row) {
